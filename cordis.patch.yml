@@ -1,0 +1,8 @@
+- insert:
+    - id: memory-starmap
+      name: dsh-memory-starmap
+      config:
+        autoCapture: false
+        backfillLimit: 200
+        defaultSecrecy: 1
+        cloudExtract: false

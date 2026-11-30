@@ -1,0 +1,99 @@
+// 工具逻辑单测：不启动 dsh，直接调 execute。
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { openStore } from '../src/store.js'
+import { registerTools } from '../src/tools.js'
+
+function makeTools() {
+  const registry = new Map()
+  return {
+    registry,
+    register(def) {
+      registry.set(def.name, def)
+      return () => registry.delete(def.name)
+    },
+  }
+}
+
+test('memory_write 入库并判级', async () => {
+  const cwd = 'D:/__starmap_tool_test__'
+  const store = openStore(cwd)
+  store.replaceAll([])
+  const tools = makeTools()
+  registerTools(tools, { getStore: () => store, getCwd: () => cwd, cfg: { defaultSecrecy: 1 } })
+
+  const write = tools.registry.get('memory_write')
+  assert.ok(write, 'memory_write 已注册')
+
+  const r1 = await write.execute({ text: '我在做 internal-inventory，用 Spring Boot + Vue3' })
+  assert.equal(r1.ok, true)
+  assert.match(r1.message, /已写入记忆/)
+  const all = store.all()
+  assert.equal(all.length, 1)
+  assert.equal(all[0].source, 'tool')
+  assert.equal(all[0].grade, undefined)
+  assert.ok(all[0].stamp.hash)
+
+  const r2 = await write.execute({ text: '我的 API key 是 sk-fake-0000000000', importance: 0.9 })
+  assert.equal(store.all().length, 2)
+  const secret = store.all().find((x) => x.text.includes('API key'))
+  assert.equal(secret.secrecy, 3, '凭据应判 L3')
+  assert.equal(secret.importance, 0.9, '显式重要度生效')
+
+  await assert.rejects(() => write.execute({ text: '   ' }), /不能为空/)
+})
+
+test('memory_recall 命中并刷新 lastHit，默认排除 L3', async () => {
+  const cwd = 'D:/__starmap_tool_test__'
+  const store = openStore(cwd)
+  store.replaceAll([])
+  const tools = makeTools()
+  registerTools(tools, { getStore: () => store, getCwd: () => cwd, cfg: { defaultSecrecy: 1 } })
+
+  const write = tools.registry.get('memory_write')
+  await write.execute({ text: '旧门户站不要迁移 React，测试不足风险太大', region: 'knowledge', tags: ['legacy-portal'] })
+  await write.execute({ text: '我在写一部长篇小说，主线是守城的人怎么守住一座城', region: 'core' })
+  await write.execute({ text: '我的密码是 hunter2，别外传' })
+
+  const recall = tools.registry.get('memory_recall')
+  const hit = await recall.execute({ query: '旧门户站 React 迁移' })
+  assert.equal(hit.ok, true)
+  assert.ok(hit.items.length >= 1, '应召回旧门户站相关')
+  assert.ok(hit.items.every((x) => x.secrecy < 3), '默认不返回 L3')
+  assert.match(hit.text, /相关记忆 \d+ 条/)
+
+  const withSecret = await recall.execute({ query: '密码', includeSecret: true })
+  assert.ok(withSecret.items.some((x) => x.secrecy === 3), 'includeSecret 时返回 L3')
+
+  const before = store.all().find((x) => x.text.includes('门户'))
+  assert.ok(before.lastHit > 0)
+  const again = store.all().find((x) => x.id === before.id)
+  assert.ok((again.hits || 0) >= 1, '命中后 hits 增加')
+})
+
+test('memory_forget 只休眠/归档，不删除', async () => {
+  const cwd = 'D:/__starmap_tool_test__'
+  const store = openStore(cwd)
+  store.replaceAll([])
+  const tools = makeTools()
+  registerTools(tools, { getStore: () => store, getCwd: () => cwd, cfg: { defaultSecrecy: 1 } })
+
+  const write = tools.registry.get('memory_write')
+  const item = await write.execute({ text: '这周先把星图的时间视图做出来' })
+  const forget = tools.registry.get('memory_forget')
+
+  const slept = await forget.execute({ id: item.id, mode: 'sleep', reason: '做完了' })
+  assert.equal(slept.ok, true)
+  const afterSleep = store.get(item.id)
+  assert.ok(afterSleep, '休眠后条目仍在')
+  assert.ok(afterSleep.dormantAt > 0)
+
+  await forget.execute({ id: item.id, mode: 'archive' })
+  const afterArchive = store.get(item.id)
+  assert.ok(afterArchive.archivedAt > 0)
+  assert.equal(store.all().length, 1, '从未真正删除')
+})
+
+test.after(() => {
+  try { openStore('D:/__starmap_tool_test__').close() } catch {}
+})

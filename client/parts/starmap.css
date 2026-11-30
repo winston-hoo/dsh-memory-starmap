@@ -1,0 +1,78 @@
+/* 记忆星图 · 从 dsh-aurabot-qq 面板样式中抽出的最小子集。
+   全部选择器都限定在 .aurabot-starmap 下，不会污染宿主项目。 */
+
+.aurabot-starmap {
+  --ab-deep: #1d3b6f;
+  --ab-sea: #3d7fd6;
+  --ab-sky: #7fb3ee;
+  --ab-foam: rgba(61, 127, 214, .10);
+  --ab-foam-2: rgba(61, 127, 214, .18);
+  --ab-text: #1f2328;
+  --ab-sub: #57606a;
+  --ab-dim: #8b949e;
+  --ab-card: #fff;
+  --ab-card-2: #f6f8fa;
+  --ab-line: rgba(0, 0, 0, .08);
+  --ab-line-2: rgba(0, 0, 0, .12);
+  --ab-ok: #1a7f37;
+  --ab-warn: #bf8700;
+  --ab-err: #cf222e;
+  --ab-hover: rgba(0, 0, 0, .04);
+  color: var(--ab-text);
+  font-size: 13px;
+  line-height: 1.6;
+  font-family: inherit;
+}
+.aurabot-starmap *,
+.aurabot-starmap *::before,
+.aurabot-starmap *::after { box-sizing: border-box; }
+
+.aurabot-starmap .ab-card { background: var(--ab-card); border: 1px solid var(--ab-line); border-radius: 14px; padding: 16px 18px; }
+.aurabot-starmap .ab-card h3 { margin: 0 0 4px; font-size: 15px; font-weight: 650; display: flex; align-items: center; gap: 8px; color: var(--ab-text); }
+.aurabot-starmap .ab-desc { color: var(--ab-sub); font-size: 12.5px; margin: 4px 0 14px; line-height: 1.65; }
+.aurabot-starmap .ab-flex { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.aurabot-starmap .ab-spacer { flex: 1; }
+.aurabot-starmap .ab-muted { color: var(--ab-sub); }
+.aurabot-starmap .ab-small { font-size: 12px; }
+.aurabot-starmap .ab-section-title { font-size: 12px; font-weight: 600; color: var(--ab-dim); letter-spacing: .06em; margin: 18px 2px 8px; }
+.aurabot-starmap .ab-note { padding: 10px 12px; border-radius: 10px; background: var(--ab-foam); color: var(--ab-text); font-size: 12.5px; border: 1px solid var(--ab-foam-2); }
+.aurabot-starmap .ab-note.err { background: rgba(207, 34, 46, .07); border-color: rgba(207, 34, 46, .25); }
+.aurabot-starmap .ab-empty { padding: 28px 12px; text-align: center; color: var(--ab-dim); }
+.aurabot-starmap .ab-empty .big { font-size: 28px; margin-bottom: 4px; }
+
+.aurabot-starmap .ab-input,
+.aurabot-starmap .ab-select { border: 1px solid var(--ab-line-2); border-radius: 8px; padding: 6px 10px; background: var(--ab-card); color: var(--ab-text); font: inherit; outline: none; min-width: 0; box-sizing: border-box; }
+.aurabot-starmap .ab-input:focus,
+.aurabot-starmap .ab-select:focus { border-color: var(--ab-sea); box-shadow: 0 0 0 3px var(--ab-foam-2); }
+.aurabot-starmap .ab-input { width: 240px; max-width: 100%; }
+.aurabot-starmap .ab-input.sm { width: 90px; }
+
+.aurabot-starmap .ab-btn { border: 1px solid var(--ab-line-2); background: var(--ab-card); color: var(--ab-text); padding: 6px 14px; border-radius: 8px; font: inherit; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.aurabot-starmap .ab-btn:hover { background: var(--ab-hover); }
+.aurabot-starmap .ab-btn:disabled { opacity: .5; cursor: default; }
+.aurabot-starmap .ab-btn.primary { background: var(--ab-sea); border-color: var(--ab-sea); color: #fff; }
+.aurabot-starmap .ab-btn.primary:hover { filter: brightness(1.07); }
+.aurabot-starmap .ab-btn.danger { color: var(--ab-err); }
+.aurabot-starmap .ab-btn.ghost { border-color: transparent; background: transparent; color: var(--ab-sub); }
+.aurabot-starmap .ab-btn.sm { padding: 3px 10px; font-size: 12px; }
+
+.aurabot-starmap .ab-spin { display: inline-block; width: 12px; height: 12px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: abStarSpinSm .7s linear infinite; vertical-align: -2px; }
+@keyframes abStarSpinSm { to { transform: rotate(360deg); } }
+
+.aurabot-starmap .ab-thin-scroll { scrollbar-width: thin; scrollbar-color: var(--ab-line-2) transparent; }
+.aurabot-starmap .ab-thin-scroll::-webkit-scrollbar { width: 7px; height: 7px; }
+.aurabot-starmap .ab-thin-scroll::-webkit-scrollbar-thumb { background: var(--ab-line-2); border-radius: 999px; }
+.aurabot-starmap .ab-thin-scroll::-webkit-scrollbar-track { background: transparent; }
+
+@media (prefers-color-scheme: dark) {
+  .aurabot-starmap {
+    --ab-text: #e6edf3;
+    --ab-sub: #adb8c4;
+    --ab-dim: #8b949e;
+    --ab-card: #161b22;
+    --ab-card-2: #21262d;
+    --ab-line: rgba(255, 255, 255, .12);
+    --ab-line-2: rgba(255, 255, 255, .18);
+    --ab-hover: rgba(255, 255, 255, .06);
+  }
+}

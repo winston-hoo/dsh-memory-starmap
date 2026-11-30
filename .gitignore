@@ -1,0 +1,17 @@
+# 依赖
+node_modules/
+pnpm-lock.yaml
+
+# 本地产物
+*.log
+.DS_Store
+Thumbs.db
+plugins-data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# 编辑器
+.vscode/
+.idea/
+*.swp

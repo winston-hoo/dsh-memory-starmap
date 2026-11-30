@@ -1,0 +1,58 @@
+{
+  "name": "dsh-memory-starmap",
+  "version": "0.1.0",
+  "description": "本地记忆星图：把 dsh 会话与知识沉淀成可交互星图（关系看结构 / 银河看时间），判密级、贴标签、算时效、只整理不删除。",
+  "license": "MIT",
+  "private": false,
+  "type": "module",
+  "main": "src/host.js",
+  "exports": {
+    ".": "./src/host.js",
+    "./client": "./client/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "slots"
+      ],
+      "external": [
+        "react"
+      ]
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build-client.mjs",
+    "test": "node --test \"test/*.test.js\""
+  },
+  "files": [
+    "src",
+    "client",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "memory",
+    "starmap",
+    "local-first"
+  ],
+  "author": "Winston",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/winston-hoo/dsh-memory-starmap.git"
+  },
+  "homepage": "https://github.com/winston-hoo/dsh-memory-starmap#readme",
+  "bugs": {
+    "url": "https://github.com/winston-hoo/dsh-memory-starmap/issues"
+  }
+}
