@@ -143,6 +143,7 @@ function LibraryPage({ toast, onChanged }) {
                   },
                 }, '看原文')
                 : null),
+          item.context ? h('div', { className: 'ms-ctx', title: item.context }, '↳ ' + item.context) : null,
           h('div', { className: 'ms-meta' },
             h('span', { className: 'ms-chip ' + (item.region || 'knowledge') }, REGION_LABEL[item.region] || '知识'),
             h('span', { className: 'ms-chip s' + (item.secrecy ?? 1) }, SECRECY_LABEL[item.secrecy ?? 1]),

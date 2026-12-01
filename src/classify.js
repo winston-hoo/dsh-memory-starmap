@@ -78,9 +78,10 @@ const TIER_BY_WORD = [
 export function judgeTier(text, region = 'knowledge', { tags = [] } = {}) {
   const s = String(text || '')
   for (const rule of TIER_BY_WORD) if (rule.re.test(s)) return rule.id
-  // 「过目不忘」只给真知识：命中技术/主题词表，或明确是原则性表述。
-  // 普通闲聊式陈述仍然按 30 天走，否则整库全变永久，分级就没意义了。
-  if (region === 'knowledge' && tags.length) return 0
+  // 知识类给「重要」（90 天），不给永久。
+  // 早先「有标签就永久」的结果是 88% 的条目永不衰减，整理机制形同虚设。
+  // 永久只留给上面的显式信号（永远/原则/底线）和核心分区。
+  if (region === 'knowledge' && tags.length) return 3
   if (region === 'core') return 0
   return 2
 }

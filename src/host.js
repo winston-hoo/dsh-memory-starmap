@@ -3,7 +3,7 @@
 import { openStore } from './store.js'
 import { classify } from './classify.js'
 import { makeItem, restamp, revise, hashOf } from './item.js'
-import { scanSessions } from './extract.js'
+import { scanSessions, contextOf } from './extract.js'
 import { buildEdges, layoutGraph3d, brightness, regionOf, initialStability, toStarTier } from './graph.js'
 import { registerTools, SYSTEM_PROMPT } from './tools.js'
 import { mergeInto } from './dedup.js'
@@ -195,6 +195,7 @@ function addItem(store, text, extra = {}, cfg = {}) {
     cwd: extra.cwd || '',
     sessionId: extra.sessionId || '',
     turnSeq: extra.turnSeq ?? null,
+    context: extra.context || contextOf(extra.cwd || '', ''),
     source: extra.source || 'manual',
     quote: extra.quote || '',
     at: Number(extra.at) || Date.now(),

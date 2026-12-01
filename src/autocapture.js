@@ -1,6 +1,6 @@
 // M1.2 自动抽取：轮次结束时把这一轮里值得记的句子判级入库。
 // 节流 1.5s 合并同轮多条；陪聊会话跳过；任何异常都只计数，不抛给对话。
-import { candidatesFromMessage, assistantCandidates, eventText, isHumanMessage } from './extract.js'
+import { candidatesFromMessage, assistantCandidates, eventText, isHumanMessage, contextOf } from './extract.js'
 import { mergeInto } from './dedup.js'
 
 const DEBOUNCE_MS = 1500
@@ -15,8 +15,9 @@ const MAX_BUFFER = 24
  * @param {(message: string) => void} [options.log]
  */
 export function createAutoCapture({ ctx, getStore, cfg, onCaptured, log = () => {} }) {
-  const buffers = new Map() // sessionId → [{role, text, at, cwd}]
+  const buffers = new Map() // sessionId → [{role, text, at, cwd, context}]
   const timers = new Map() // sessionId → timeout
+  const titles = new Map() // sessionId → 会话标题（给记忆做锚点）
   const counters = { captured: 0, merged: 0, skipped: 0, turns: 0 }
 
   const push = (sessionId, unit) => {
@@ -42,6 +43,7 @@ export function createAutoCapture({ ctx, getStore, cfg, onCaptured, log = () => 
         const meta = {
           sessionId,
           cwd: unit.cwd || '',
+          context: unit.context || '',
           at: unit.at || Date.now(),
           source: 'auto',
           sessionSecrecy: cfg.defaultSecrecy ?? 1,
@@ -89,16 +91,22 @@ export function createAutoCapture({ ctx, getStore, cfg, onCaptured, log = () => 
         if (/aurabot[\\/]qq-chats/i.test(cwd)) return
 
         const type = String(event?.type || '')
+        if (type === 'session/title') {
+          const next = String(event?.data?.title || '').trim()
+          if (next) titles.set(sessionId, next)
+          return
+        }
         if (type === 'turn/end') {
           counters.turns += 1
           if (buffers.get(sessionId)?.length) schedule(sessionId)
           return
         }
+        const context = contextOf(cwd, titles.get(sessionId) || String(session?.meta?.title || session?.title || ''))
         if (type === 'user/message') {
           if (!isHumanMessage(event)) return
           const text = eventText(event)
           if (!text) return
-          push(sessionId, { role: 'user', text, at: event.time, cwd })
+          push(sessionId, { role: 'user', text, at: event.time, cwd, context })
           schedule(sessionId)
           return
         }
@@ -107,7 +115,7 @@ export function createAutoCapture({ ctx, getStore, cfg, onCaptured, log = () => 
           if (!buffers.get(sessionId)?.length) return
           const text = eventText(event)
           if (!text) return
-          push(sessionId, { role: 'assistant', text, at: event.time, cwd })
+          push(sessionId, { role: 'assistant', text, at: event.time, cwd, context })
         }
       } catch (error) {
         counters.skipped += 1

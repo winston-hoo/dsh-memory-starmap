@@ -3,6 +3,7 @@
 import { classify } from './classify.js'
 import { makeItem, restamp } from './item.js'
 import { brightness, initialStability } from './graph.js'
+import { contextOf } from './extract.js'
 
 const str = (description) => ({ type: 'string', description })
 const int = (description) => ({ type: 'integer', description })
@@ -26,23 +27,43 @@ function keywordScore(text, query) {
   return hit / grams.size
 }
 
-function recall(store, { query, limit = 8, includeSecret = false, now = Date.now() }) {
-  const pool = store.all().filter((it) => !it.archivedAt)
+// 关键词命中率低于这个数，进来也只是噪音：亮度高的无关条目会靠 b 挤掉真正相关的。
+// 0.34 约等于「query 拆成 3 个词只命中 1 个」——那种程度的匹配没有参考价值。
+const MIN_KW = 0.34
+// 休眠条目降权，但强命中仍能被召回（召回即唤醒）
+const DORMANT_FACTOR = 0.6
+
+function rank(pool, query, now, minKw) {
   const scored = []
   for (const it of pool) {
-    // 密级兜底：L3 默认不参与自动召回
-    if (!includeSecret && Number(it.secrecy) >= 3) continue
-    const kw = keywordScore([it.text, ...(it.tags || [])].join(' '), query)
+    const kw = keywordScore([it.text, ...(it.tags || []), it.context || ''].join(' '), query)
+    if (kw < minKw) continue
     const S = Number(it.S) > 0 ? Number(it.S) : initialStability(it)
     const b = brightness({ S, lastHit: it.lastHit }, it, now)
     const imp = Number(it.importance) || 0.5
-    // 没有关键词命中时也允许高亮星进来，但权重压低，避免召回一堆无关的
-    const score = kw * 0.62 + b * 0.16 + imp * 0.14 + (it.invalidAt ? 0 : 0.08)
-    if (kw === 0 && score < 0.35) continue
-    scored.push({ it, score, b })
+    let score = kw * 0.74 + b * 0.11 + imp * 0.08 + (it.invalidAt ? 0 : 0.07)
+    if (it.dormantAt) score *= DORMANT_FACTOR
+    scored.push({ it, score, b, kw })
   }
   scored.sort((a, b) => b.score - a.score)
-  return scored.slice(0, Math.max(1, Math.min(30, Number(limit) || 8)))
+  return scored
+}
+
+export function recall(store, { query, limit = 8, includeSecret = false, now = Date.now() }) {
+  const pool = store.all().filter((it) => {
+    if (it.archivedAt) return false
+    // 密级兜底：L3 默认不参与自动召回
+    if (!includeSecret && Number(it.secrecy) >= 3) return false
+    return true
+  })
+  let rows = rank(pool, query, now, MIN_KW)
+  let loose = false
+  if (!rows.length) {
+    // 强匹配一条都没有时才放宽，并明确告诉调用方「这批是宽松匹配」
+    rows = rank(pool, query, now, 0)
+    loose = rows.length > 0
+  }
+  return { rows: rows.slice(0, Math.max(1, Math.min(30, Number(limit) || 8))), loose }
 }
 
 export function registerTools(tools, { getStore, getCwd, cfg }) {
@@ -61,6 +82,7 @@ export function registerTools(tools, { getStore, getCwd, cfg }) {
         importance: num('重要度 0–1，默认 0.5；用户强调「重要/关键」时给 0.8 以上'),
         secrecy: int('密级 0 公开 / 1 个人 / 2 敏感 / 3 机密；不确定就留空，规则会判'),
         tier: { type: 'string', enum: ['永久', '重要', '一般', '小事', '琐碎', '短暂'], description: '保留期，留空按规则判' },
+        context: str('这条事实属于哪件事，例如「DSH · 插件 profile 排查」。留空会按当前目录推断，但推断通常不如你写一句准'),
       },
       required: ['text'],
       additionalProperties: false,
@@ -82,7 +104,13 @@ export function registerTools(tools, { getStore, getCwd, cfg }) {
       if (args.tier && TIER_WORDS[args.tier] !== undefined) force.tier = TIER_WORDS[args.tier]
       const grade = classify(text, { sessionSecrecy: cfg.defaultSecrecy ?? 1, cwd, force })
       if (Array.isArray(args.tags) && args.tags.length) grade.tags = [...new Set([...args.tags, ...grade.tags])].slice(0, 8)
-      const item = makeItem(text, { grade, cwd, source: 'tool', by: 'model' })
+      const item = makeItem(text, {
+        grade,
+        cwd,
+        source: 'tool',
+        by: 'model',
+        context: String(args.context || '').trim() || contextOf(cwd, ''),
+      })
       store.save(item)
       store.audit('tool-write', { id: item.id, secrecy: item.secrecy, tier: item.tier })
       return {
@@ -114,19 +142,20 @@ export function registerTools(tools, { getStore, getCwd, cfg }) {
     },
     async execute(args) {
       const store = getStore()
-      const rows = recall(store, {
+      const { rows, loose } = recall(store, {
         query: args?.query,
         limit: Number(args?.limit) || 8,
         includeSecret: args?.includeSecret === true,
       })
       if (!rows.length) return { ok: true, items: [], text: `记忆库里没有和「${args?.query || ''}」相关的条目。` }
-      // 命中即强化：刷新 lastHit、hitDays 去重累加
+      // 命中即强化：刷新 lastHit、hitDays 去重累加；休眠的被召到就顺手唤醒
       const today = new Date().setHours(0, 0, 0, 0)
       for (const row of rows) {
         const it = row.it
         const lastDay = it.lastHit ? new Date(it.lastHit).setHours(0, 0, 0, 0) : 0
         const next = { ...it, lastHit: Date.now(), hits: (it.hits || 0) + 1 }
         if (lastDay !== today) next.hitDays = (it.hitDays || 0) + 1
+        if (next.dormantAt) delete next.dormantAt
         store.save(next)
       }
       const lines = rows.map((row, i) => {
@@ -134,12 +163,21 @@ export function registerTools(tools, { getStore, getCwd, cfg }) {
         const when = new Date(it.at || it.lastHit || Date.now()).toISOString().slice(0, 10)
         const flag = it.invalidAt ? '（当时的情形，可能已过时）' : ''
         const sec = Number(it.secrecy) >= 3 ? '[机密] ' : ''
-        return `${i + 1}. ${sec}${it.text}${flag}　— ${when}${(it.tags || []).length ? ' · ' + it.tags.join('/') : ''}`
+        const ctx = it.context ? `〔${it.context}〕` : ''
+        return `${i + 1}. ${ctx}${sec}${it.text}${flag}　— ${when}${(it.tags || []).length ? ' · ' + it.tags.join('/') : ''}`
       })
       return {
         ok: true,
-        items: rows.map((row) => ({ id: row.it.id, text: row.it.text, at: row.it.at, region: row.it.region, secrecy: row.it.secrecy, score: Number(row.score.toFixed(3)) })),
-        text: `相关记忆 ${rows.length} 条：\n${lines.join('\n')}`,
+        items: rows.map((row) => ({
+          id: row.it.id,
+          text: row.it.text,
+          context: row.it.context || '',
+          at: row.it.at,
+          region: row.it.region,
+          secrecy: row.it.secrecy,
+          score: Number(row.score.toFixed(3)),
+        })),
+        text: `${loose ? '（没有足够匹配的条目，以下是宽松匹配，参考价值有限）\n' : ''}相关记忆 ${rows.length} 条：\n${lines.join('\n')}`,
       }
     },
   }))

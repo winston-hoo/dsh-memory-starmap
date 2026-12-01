@@ -71,8 +71,7 @@ test('memory_recall 命中并刷新 lastHit，默认排除 L3', async () => {
   assert.ok((again.hits || 0) >= 1, '命中后 hits 增加')
 })
 
-test('memory_forget 只休眠/归档，不删除', async () => {
-  const cwd = 'D:/__starmap_tool_test__'
+test('memory_forget 只休眠/归档，不删除', async () => {  const cwd = 'D:/__starmap_tool_test__'
   const store = openStore(cwd)
   store.replaceAll([])
   const tools = makeTools()
@@ -96,4 +95,35 @@ test('memory_forget 只休眠/归档，不删除', async () => {
 
 test.after(() => {
   try { openStore('D:/__starmap_tool_test__').close() } catch {}
+})
+
+test('写记忆时带锚点，召回结果里能看见出处', async () => {
+  const cwd = 'D:/__starmap_context_test__/acme-admin'
+  const store = openStore(cwd)
+  store.replaceAll([])
+  const tools = makeTools()
+  registerTools(tools, { getStore: () => store, getCwd: () => cwd, cfg: { defaultSecrecy: 1 } })
+
+  const write = tools.registry.get('memory_write')
+  const r = await write.execute({
+    text: '后台管理页面要新增主账号字段，权限按园区隔离',
+    context: 'acme-admin · 主账号字段',
+  })
+  assert.equal(r.ok, true)
+  const saved = store.get(r.id)
+  assert.equal(saved.context, 'acme-admin · 主账号字段')
+
+  // 不传 context 时按 cwd 末段推断
+  const r2 = await write.execute({ text: '这个后台用的是 Vue3 加 Element Plus' })
+  assert.equal(store.get(r2.id).context, 'acme-admin')
+
+  const recall = tools.registry.get('memory_recall')
+  const hit = await recall.execute({ query: '主账号字段 权限' })
+  assert.ok(hit.items.length >= 1)
+  assert.equal(hit.items[0].context, 'acme-admin · 主账号字段')
+  assert.match(hit.text, /〔acme-admin · 主账号字段〕/, '召回文本里要带出处')
+
+  // 锚点也参与关键词匹配：按项目名能搜到
+  const byProject = await recall.execute({ query: 'acme-admin' })
+  assert.ok(byProject.items.length >= 1, '按项目名应该能召回')
 })

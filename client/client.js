@@ -194,6 +194,7 @@ window.__ModuleLoader__.load({
 .ms-row.dead { opacity: .55; }
 .ms-rowmain { flex: 1; min-width: 0; }
 .ms-text { font-size: 13px; line-height: 1.6; word-break: break-word; }
+.ms-ctx { font-size: 11.5px; color: var(--ms-sub); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ms-meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
 .ms-time { color: var(--ms-dim); font-size: 11px; margin-left: auto; }
 .ms-chip { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--ms-foam); color: var(--ms-sub); white-space: nowrap; }
@@ -2134,6 +2135,7 @@ function LibraryPage({ toast, onChanged }) {
                   },
                 }, '看原文')
                 : null),
+          item.context ? h('div', { className: 'ms-ctx', title: item.context }, '↳ ' + item.context) : null,
           h('div', { className: 'ms-meta' },
             h('span', { className: 'ms-chip ' + (item.region || 'knowledge') }, REGION_LABEL[item.region] || '知识'),
             h('span', { className: 'ms-chip s' + (item.secrecy ?? 1) }, SECRECY_LABEL[item.secrecy ?? 1]),

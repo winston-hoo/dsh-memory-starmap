@@ -22,6 +22,7 @@ export function makeItem(text, {
   sessionId = '',
   turnSeq = null,
   cwd = '',
+  context = '',
   source = 'manual',
   quote = '',
   at = Date.now(),
@@ -44,6 +45,8 @@ export function makeItem(text, {
     sessionId,
     turnSeq,
     cwd,
+    // 「项目 · 会话标题」：单条结论脱离上下文就没人看得懂，这段是它的锚点
+    context: String(context || '').trim(),
     quote: quote || item_text_of(text),
     hits: 0,
   }

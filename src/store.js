@@ -158,7 +158,8 @@ export class MemoryStore {
     }
     return {
       total: all.length,
-      live: count((it) => !it.invalidAt && !it.archivedAt),
+      live: count((it) => !it.invalidAt && !it.archivedAt && !it.dormantAt),
+      dormant: count((it) => Boolean(it.dormantAt) && !it.archivedAt),
       outdated: count((it) => Boolean(it.invalidAt) && !it.archivedAt),
       archived: count((it) => Boolean(it.archivedAt)),
       permanent: count((it) => it.tier === 0),

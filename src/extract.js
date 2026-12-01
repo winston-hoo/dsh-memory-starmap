@@ -165,6 +165,68 @@ export function assistantCandidates(text, meta, maxPerSession = 5) {
   return out
 }
 
+/** 从事件流里取会话标题（标题会随对话变化，取最后一个）。 */
+export function titleOf(events) {
+  let title = ''
+  for (const event of events || []) {
+    if (event?.type === 'session/title' && event.data?.title) title = String(event.data.title)
+  }
+  return title.replace(/\s+/g, ' ').trim()
+}
+
+// 这些目录名做项目名没有任何辨识度，遇到就往上再找一层
+const GENERIC_DIRS = new Set([
+  'workspace', 'workspaces', 'data', 'server', 'client', 'src', 'app', 'apps', 'lib', 'dist', 'build',
+  'public', 'static', 'web', 'ui', 'main', 'desktop', 'profile', 'profiles', 'project', 'projects',
+  'qq-chats', 'chats', 'temp', 'tmp', 'home',
+])
+
+function projectOf(cwd) {
+  const parts = String(cwd || '').replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean)
+  let name = parts.pop() || ''
+  let hops = 0
+  while (GENERIC_DIRS.has(name.toLowerCase()) && parts.length && hops < 4) {
+    name = parts.pop() || ''
+    hops += 1
+  }
+  return name
+}
+
+function cleanTitle(title) {
+  let t = String(title || '').replace(/\s+/g, ' ').trim()
+  if (!t) return ''
+  // 标题是 URL 时只留最后一段，整条链接放在锚点里没意义
+  if (/^https?:\/\//i.test(t)) {
+    try {
+      const u = new URL(t)
+      const last = u.pathname.split('/').filter(Boolean).pop()
+      return (last || u.hostname).replace(/\.git$/, '').slice(0, 40)
+    } catch {
+      return t.slice(0, 40)
+    }
+  }
+  // 问候语和系统提示被自动设成标题时，对定位没有帮助
+  if (/^(你好|您好|hi|hello|在吗|测试|test|ok)$/i.test(t)) return ''
+  if (/^(你现在的身份|你是一位|你在做|你的身份|你要|仓库：|项目：|任务：|目标：|请|现在开始)/.test(t)) return ''
+  // 自动标题常带「，…」「（…」的后半截，只留主句
+  t = t.split(/[，（(]/)[0].trim()
+  // 没闭合的引号/书名号说明标题是从中间截的，在引号处断开
+  const quoteAt = t.search(/[「『【〔《]/)
+  if (quoteAt > 0) t = t.slice(0, quoteAt).trim()
+  // 截断后残留的半个引号/括号会让锚点看着很脏
+  t = t.replace(/[「『"'`〔【(<]+$/, '').trim()
+  if (t.length < 3) return ''
+  return t.slice(0, 40)
+}
+
+/** 「项目 · 会话标题」，给单条记忆做锚点。 */
+export function contextOf(cwd, title) {
+  const project = projectOf(cwd)
+  const t = cleanTitle(title)
+  if (project && t) return `${project} · ${t}`
+  return project || t
+}
+
 /** 归一化 cwd，用于跨平台比较。 */
 function normCwd(v) {
   return String(v || '').replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase()
@@ -268,6 +330,7 @@ export async function scanSessions(ctx, { cwd = '', limit = 30, sessionId = '', 
     const createdAt = header.createdAt || events[0]?.time || Date.now()
     // 陪聊会话（Aurabot 的 QQ 聊天）里的助手回复是"怎么回这句话"，不是知识，跳过
     const isChatLog = /aurabot[\\/]qq-chats/i.test(String(header.cwd || ''))
+    const context = contextOf(header.cwd || cwd, titleOf(events))
     for (const event of events) {
       if (event.type === 'assistant/message' && includeAssistant && !isChatLog) {
         const said = eventText(event)
@@ -276,6 +339,7 @@ export async function scanSessions(ctx, { cwd = '', limit = 30, sessionId = '', 
           sessionId: id,
           turnSeq: event.seq ?? null,
           cwd: header.cwd || cwd,
+          context,
           sessionSecrecy: 1,
           at: event.time || createdAt,
         })) {
@@ -292,6 +356,7 @@ export async function scanSessions(ctx, { cwd = '', limit = 30, sessionId = '', 
         sessionId: id,
         turnSeq: event.seq ?? null,
         cwd: header.cwd || cwd,
+        context,
         sessionSecrecy: 1,
         at: event.time || createdAt,
         source: 'session',
