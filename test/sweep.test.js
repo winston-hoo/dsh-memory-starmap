@@ -85,6 +85,7 @@ test('「当时」满 180 天也归档', () => {
 test('全部整理完不删任何东西，条数守恒', () => {
   const store = openStore(CWD)
   store.replaceAll([])
+  // 状态是 derive 的（与 NOW 有关），必须让界面按同一个 NOW 取值，否则跨测试比的不是一个时刻
   const sweeper = createSweeper({ getStore: () => store, cfg: { dormantDays: 60, archiveDays: 180 } })
 
   seed(store, { text: 'A 新记的', ageDays: 2 })
@@ -97,9 +98,9 @@ test('全部整理完不删任何东西，条数守恒', () => {
   sweeper.run(NOW) // 再跑一次应该幂等
   assert.equal(store.all().length, before, '条数必须守恒')
   const byState = {
-    live: store.page({ state: 'live', size: 100 }).total,
-    dormant: store.page({ state: 'dormant', size: 100 }).total,
-    archived: store.page({ state: 'archived', size: 100 }).total,
+    live: store.page({ state: 'live', size: 100, now: NOW }).total,
+    dormant: store.page({ state: 'dormant', size: 100, now: NOW }).total,
+    archived: store.page({ state: 'archived', size: 100, now: NOW }).total,
   }
   assert.equal(byState.archived, 1, '只有 D 进归档')
   assert.equal(byState.live, 2, 'A 和 C 还在主视图')

@@ -56,33 +56,55 @@ export function normalizeSecrecy(v) {
 // ---- 分区 ----
 
 const PERSON_RE = /(喜欢|讨厌|习惯|脾气|性格|口味|生日|叫|称呼|女朋友|男朋友|老婆|老公|孩子|妈妈|爸爸|同事|老板|朋友)/
+// 核心：用户自己立的规矩。这一条不命中就只能靠 tier=永久 兜。
+const CORE_RE = /(永远记住|绝不能忘|永远不要|永远别|原则|底线|规矩|以后都|以后别|决不允许|不许|禁止|铁律)/
+// 核心分区必须能被 tier=0（永久）带进来：用户手动钉死的东西就是「核心」
+const EVENT_RE = /(今天|昨天|前天|上周|刚才|去了|吃了|见了|做了|完成了|上线了|发布了|搞定了|失败了|踩坑)/
 
+/**
+ * 分区判定。core 优先——「永远不要假装删除」这种句子同时含「不要」和「删除」，
+ * 归到 knowledge 就丢了它的份量。
+ */
 export function judgeRegion(text, tags = []) {
   const s = String(text || '')
-  if (tags.includes('经历') || /(今天|昨天|前天|上周|刚才|去了|吃了|见了|做了|完成|上线|发布)/.test(s)) return 'event'
-  if (PERSON_RE.test(s)) return 'person'
-  if (/(最重要|核心|永远记住|绝不能忘|原则|底线)/.test(s)) return 'core'
+  if (CORE_RE.test(s)) return 'core'
+  if (/(最重要|核心|永远记住|绝不能忘)/.test(s)) return 'core'
+  if (PERSON_RE.test(s) && !/\.(js|ts|py|java|vue)\b/.test(s)) return 'person'
+  if (tags.includes('经历') || EVENT_RE.test(s)) return 'event'
   return 'knowledge'
 }
 
 // ---- 保留期 ----
 
 const TIER_BY_WORD = [
-  { re: /(永远|永久|一直记着|别忘|不能忘|原则|底线)/, id: 0 },
+  // 永久（tier 0）只认「用户要求永久记住」的措辞。单说「永远/永久」不行——
+  // 「对话永远在白天」「永久车牌」「被永久封禁」都只是正文里的副词，
+  // 按它判永久会让一条随手记的东西再也不会过期。
+  { re: /(永远记住|永远记得|永远别忘了?|永久记住|永久保存|一直记着|不能忘|别忘(了)?[：:，,]?$|立个规矩|定个规矩|原则是|底线是)/, id: 0 },
   { re: /(重要|关键|必须|一定要|重点)/, id: 3 },
   { re: /(今天|今晚|明天|待会|一会儿|临时)/, id: 4 },
   { re: /(这周|本周|下周)/, id: 1 },
   { re: /(这个月|本月|月底)/, id: 5 },
 ]
 
-export function judgeTier(text, region = 'knowledge', { tags = [] } = {}) {
+// 「重要」的例外通道：显式结论措辞，不含「所以/因此/导致」这类纯因果连词。
+const STRONG_TIER_RE = /(结论|根因|本质是|定义是|定论|规则是|口径是|规范是|原则是|必须|禁止|铁律|以后都|一律|统一按)/
+
+/**
+ * 保留期。默认给「一般（30 天）」，不再拿「有标签」当挡箭牌升到 90 天。
+ * 升级只有三条路：显式措辞、被反复召回、用户钉死（force.tier）。
+ */
+export function judgeTier(text, region = 'knowledge', { tags = [], hits = 0, hitDays = 0, revisions = 0, force = null } = {}) {
+  if (force !== null && force !== undefined) return force
   const s = String(text || '')
-  for (const rule of TIER_BY_WORD) if (rule.re.test(s)) return rule.id
-  // 知识类给「重要」（90 天），不给永久。
-  // 早先「有标签就永久」的结果是 88% 的条目永不衰减，整理机制形同虚设。
-  // 永久只留给上面的显式信号（永远/原则/底线）和核心分区。
-  if (region === 'knowledge' && tags.length) return 3
+  if (CORE_RE.test(s)) return 0
   if (region === 'core') return 0
+  for (const rule of TIER_BY_WORD) if (rule.re.test(s)) return rule.id
+  // 「重要（90 天）」只给真正被用过的东西：召回 ≥3 次、命中 ≥3 天、改过 ≥2 次。
+  if (hits >= 3 || hitDays >= 3 || revisions >= 2) return 3
+  // 例外只有一种：显式结论词 + 足够长。因果连词（所以/因此/导致）不算——
+  // 实测 439 条存量里 94.5% 的 tier3 都靠它命中，等于把「重要」变成长度函数。
+  if (s.length >= 20 && STRONG_TIER_RE.test(s)) return 3
   return 2
 }
 
@@ -103,7 +125,7 @@ export function judgeImportance(text, { secrecy = 1, region = 'knowledge' } = {}
 // ---- 标签 ----
 
 const TECH_WORDS = ['Spring Boot', 'SpringBoot', 'Vue3', 'Vue 3', 'Vue', 'React', 'TypeScript', 'Node.js', 'Java', 'Python', '微信小程序', '小程序', 'MySQL', 'Redis', 'Docker', 'Kubernetes', 'SQLite', 'jQuery', 'RuoYi', 'uni-app', 'HBuilderX', 'DSH', 'DeepSeek']
-const TOPIC_WORDS = ['项目', '系统', '平台', '接口', '报文', '星图', '记忆', '文档', '论文', '专利', '汇报', '竞品', '剪贴板', '插件', '部署', '数据库', '重构', '迁移', 'ISO']
+const TOPIC_WORDS = ['资产预警', '停车场', '报文', '星图', '记忆', '小说', '关山灯', '股票', '中国西电', '荣联科技', '集合竞价', 'ISO', '申报', '专利', '论文', '汇报', '竞品', '剪贴板', '插件']
 
 /** 句子里有没有领域词（技术栈 / 长期主题）。 */
 export function hasTechWord(text) {
@@ -131,12 +153,12 @@ export function extractTags(text, { cwd = '', secrecy = 1 } = {}) {
 
 // ---- 汇总 ----
 
-export function classify(text, { sessionSecrecy = 1, cwd = '', force = {} } = {}) {
+export function classify(text, { sessionSecrecy = 1, cwd = '', force = {}, hits = 0, hitDays = 0, revisions = 0 } = {}) {
   const s = String(text || '').trim()
   const secrecy = judgeSecrecy(s, sessionSecrecy)
   const tags = extractTags(s, { cwd, secrecy: secrecy.level })
   const region = force.region || judgeRegion(s, tags)
-  const tier = force.tier !== undefined ? force.tier : judgeTier(s, region, { tags })
+  const tier = judgeTier(s, region, { tags, hits, hitDays, revisions, force: force.tier })
   const importance = force.importance !== undefined ? force.importance : judgeImportance(s, { secrecy: secrecy.level, region })
   const days = TIER_DAYS[tier] ?? null
   return {

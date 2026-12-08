@@ -150,3 +150,18 @@
   .ms-chip.core { background: rgba(255, 209, 102, .18); color: #ffd166; }
   .ms-chip.knowledge { background: rgba(127, 178, 240, .18); color: #9dc6f5; }
 }
+
+/* 恢复包：等宽、可选中、不抢视觉 */
+.ms-packet {
+  margin: 0 0 14px;
+  padding: 14px 16px;
+  max-height: 46vh;
+  overflow: auto;
+  border-radius: 12px;
+  background: var(--ms-foam);
+  color: var(--ms-text);
+  font: 12.5px/1.7 ui-monospace, SFMono-Regular, Consolas, monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}

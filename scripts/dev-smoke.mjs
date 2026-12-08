@@ -10,11 +10,11 @@ const store = openStore(cwd)
 store.replaceAll([])
 
 const samples = [
-  '我在做内部库存系统，用 Spring Boot + Vue3',
-  '记住：旧门户站不要再迁移前端框架，测试不足风险太大',
+  '我在做 asset-warning-system，用 Spring Boot + Vue3，准备 ISO 申报',
+  '记住：停车场平台 park_platform 不要迁移 React，测试不足风险太大',
   '我的 API key 是 sk-abc123，别写进代码里',
-  '我已经决定了：这版先做自定义搜索，向量方案推迟到下一版',
-  '我在写一部长篇小说，主线是守城的人怎么守住一座城',
+  '中国西电现在的主线逻辑是特高压招标，明天看集合竞价',
+  '关山灯写到第十一卷了，男主陈牧云的核心动机是守护铁门关',
   '这周先把星图的时间视图做出来',
 ]
 

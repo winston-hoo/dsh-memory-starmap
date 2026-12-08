@@ -10,6 +10,7 @@ import { mergeInto } from './dedup.js'
 import { loadRuntimeConfig, saveRuntimeConfig, CONFIG_FILE } from './config.js'
 import { createAutoCapture } from './autocapture.js'
 import { createSweeper } from './sweep.js'
+import { packRecovery, packetView } from './recovery.js'
 
 export const name = 'memory-starmap'
 export const inject = ['webServer']
@@ -293,7 +294,8 @@ export function apply(ctx, config = {}) {
       tools: Boolean(toolsSvc && typeof toolsSvc.register === 'function'),
       toolNames: (() => {
         try {
-          return ['memory_write', 'memory_recall', 'memory_forget'].filter((n) => Boolean(toolsSvc?.get?.(n)))
+          // memory 是统一入口，与三个兼容薄壳一起报——少报它，Agent 就不知道能 action=recover
+          return ['memory', 'memory_write', 'memory_recall', 'memory_forget'].filter((n) => Boolean(toolsSvc?.get?.(n)))
         } catch { return [] }
       })(),
       prompt: Boolean(promptSvc),
@@ -372,6 +374,14 @@ export function apply(ctx, config = {}) {
   })
 
   // 揭示 L3 原文：显式动作，每次都留审计。
+  // 被推翻的旧条目点「查新」时，取取代它的那一条
+  route('/memory/get', async (req) => {
+    const id = queryOf(req).get('id') || ''
+    const it = id ? getStore().get(id) : null
+    if (!it) return { ok: false, message: '这条记忆不在了' }
+    return { ok: true, item: { ...it, text: visibleText(it), masked: Number(it.secrecy) >= 3 } }
+  })
+
   route('/reveal', async (req) => {
     const body = await readBody(req)
     const s = getStore()
@@ -508,14 +518,22 @@ export function apply(ctx, config = {}) {
     }
   })
 
-  route('/export', async () => {
+  route('/export', async (req) => {
+    const q = queryOf(req)
     const s = getStore()
-    const items = s.all()
+    // 默认不带 L3 机密：导出文件会被拷来拷去，机密一旦出去就收不回来。
+    // 要连机密一起导，得显式 secret=1 —— 这个动作会落审计。
+    const withSecret = q.get('secret') === '1'
+    const items = s.all().filter((it) => withSecret || Number(it.secrecy) < 3)
+    const skipped = s.all().length - items.length
+    if (withSecret) s.audit('export-secret', { count: items.length })
     return {
       ok: true,
       exportedAt: Date.now(),
       workspace: resolveCwd(ctx),
       schema: 1,
+      withSecret,
+      skippedSecret: skipped,
       items: items.map((it) => ({ ...it, stamp: { ...(it.stamp || {}), hash: it.stamp?.hash || hashOf(it) } })),
     }
   })
@@ -540,8 +558,24 @@ export function apply(ctx, config = {}) {
     return { ok: true, message: `导入 ${added} 条，跳过 ${skipped} 条`, added, skipped }
   })
 
+  // 压缩恢复：面板「恢复包」页用，和 memory action=recover 同一套逻辑
+  route('/recover', async (req) => {
+    const q = queryOf(req)
+    const packet = packRecovery(getStore(), {
+      mode: q.get('mode') || 'wip',
+      cwd: resolveCwd(ctx),
+      query: q.get('q') || '',
+      limit: Number(q.get('limit')) || 12,
+      includeSecret: q.get('secret') === '1',
+    })
+    return { ok: true, ...packetView(packet) }
+  })
+
   route('/audit', async (req) => {
     const q = queryOf(req)
-    return { ok: true, list: getStore().audits(Number(q.get('limit')) || 50) }
+    const limit = Math.max(1, Math.min(500, Number(q.get('limit')) || 50))
+    const list = getStore().audits(limit)
+    // 兼容两种字段名：老记录可能只有 action
+    return { ok: true, count: list.length, list: list.map((row) => ({ ...row, kind: row.kind || row.action || '?' })) }
   })
 }

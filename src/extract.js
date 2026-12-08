@@ -3,6 +3,7 @@
 import { classify, hasTechWord } from './classify.js'
 import { makeItem } from './item.js'
 import { listLogs, readHeader, readLog } from './session-files.js'
+import { anchorClause, cleanSentence } from './shape.js'
 
 /** 会话事件里的正文：不同事件类型字段不一样，全部兼容。 */
 export function eventText(event) {
@@ -63,16 +64,22 @@ const TASK_WORDS = /(文件|目录|页面|接口|行号|报告|输出|任务|步
 const CODE_HINT = /(`{2,}|\/[\w.-]+\/|\.(js|ts|mjs|cjs|json|vue|java|py|css|html)\b)/
 const FIRST_PERSON = /^(我|我们|我的|我们的|咱)/
 const DECISION = /(以后别|以后都|下次别|不要再|不要再犯|记住[：:]?|记一下|别再|确定用|决定用|采用|统一用|规范是|约定是|原则是|底线是|不许|禁止|就按这个|按这个来)/
+// 因果 / 操作结构：陈述句里有这些，才说明它讲了一件事的来龙去脉，而不是随口一句
+const CAUSAL = /(所以|因此|导致|结果|前提|取决于|否则|因为|换成|改成|关掉|先.{0,8}再|之后|以后|降到|升到|涨到|掉到)/
 
 function isTaskInstruction(s) {
   if (TASK_HEAD.test(s)) return true
   if (CODE_HINT.test(s) && !FIRST_PERSON.test(s)) return true
-  if (TASK_WORDS.test(s) && /(需要|必须|应该|要|请)/.test(s) && !FIRST_PERSON.test(s)) return true
+  // 「文件/目录/命令」这类词出现在技术陈述里太常见（「删文件前先关 WAL」），
+  // 只有同时是祈使语气、又没有领域锚点时才当任务指令
+  if (TASK_WORDS.test(s) && /(需要|必须|应该|要|请)/.test(s) && !FIRST_PERSON.test(s)) {
+    if (!CAUSAL.test(s) && !/《[^》]+》|\b[A-Z][A-Za-z]{2,}\b|\d/.test(s)) return true
+  }
   return false
 }
 
 function looksLikeFact(s, strict = false) {
-  if (s.length < 8 || s.length > 140) return false
+  if (s.length < 8 || s.length > 160) return false
   if (/[?？]\s*$/.test(s)) return false // 问句一律不收
   if (/^[?？]/.test(s)) return false
   if (/^[#>*-]\s/.test(s) && s.length < 16) return false
@@ -80,8 +87,10 @@ function looksLikeFact(s, strict = false) {
   if (/^[\d\s.%+-]+$/.test(s)) return false
   if (isNoiseText(s)) return false
   if (isTaskInstruction(s)) return false
-  // 聊天插件写回来的「AI 日记」：第三方叙述口吻，没有领域词就不算用户的事实
-  if (!hasTechWord(s) && /(对方|互动|尚未|仍在|示意|回应说|答应先)/.test(s)) return false
+  // 聊天插件写回来的「AI 日记」：第三方叙述口吻，没有领域词就不算用户的事实。
+  // 「仍在/尚未」这类词在技术陈述里也太常见（「换成仍在维护的版本」），必须配合叙述口吻才算
+  if (!hasTechWord(s) && /(对方|互动|示意|回应说|答应先)/.test(s)) return false
+  if (/^(对方|他|她|群里|大家)(说|问|回|表示)/.test(s) && !/\b[A-Z][A-Za-z]{2,}\b/.test(s)) return false
 
   const decision = DECISION.test(s)
   // 「某人：……」是转发格式，不是本人在陈述（「记住：…」这类由 decision 放行）
@@ -97,6 +106,11 @@ function looksLikeFact(s, strict = false) {
   if (strict) return decision || (hasTechWord(s) && /(是|用|基于|采用)/.test(s))
   if (FIRST_PERSON.test(s) || decision) return true
   if (hasTechWord(s) && /(是|用|基于|采用|部署在|跑在|定位|指的是)/.test(s)) return true
+  // 第三人称的技术陈述也是知识：「SQLite 的 WAL 模式要先关掉再删文件」「把索引换成自建倒排后召回降到 0.4ms」
+  // 只放行带明确因果/操作结构 + 领域锚点的，避免把用户转述的闲话也收进来
+  // 没有具体锚点（数字/专名/领域词）又带技术词，但只是泛泛一句「建议换成 X」——不算事实
+  // 判据：领域词 + 操作/因果结构都命中才算。想调试某句话为什么被丢，用 __debugFact 看落点。
+  if (anchored && CAUSAL.test(s)) return true
   return false
 }
 
@@ -117,16 +131,27 @@ export function nearDuplicate(a, b) {
   return shared / (A.size + B.size - shared) >= 0.82
 }
 
-/** 一段用户消息 → 候选记忆条目（未去重）。 */
+/** 一段用户消息 → 候选记忆条目（未去重）。从句会被补主语，补不全就整条丢弃。 */
 export function candidatesFromMessage(text, meta) {
   const out = []
   const strict = meta.strict === true
-  for (const s of splitSentences(text)) {
-    if (!looksLikeFact(s, strict)) continue
-    const clean = s.replace(/^[-*\d.\s]+/, '').trim()
+  const sentences = splitSentences(text)
+  const history = []
+  for (const s of sentences) {
+    if (!looksLikeFact(s, strict)) {
+      history.push(s)
+      continue
+    }
+    // 以「所以/但是/这/那」开头的句子，主语在上一句；补不出来就是半句话
+    const anchored = anchorClause(s, history.slice().reverse())
+    history.push(s)
+    if (!anchored) continue
+    const clean = anchored.text
     if (!clean) continue
+    // 补完再验一遍：补出来的句子必须仍然像事实
+    if (anchored.completed && !looksLikeFact(clean, strict)) continue
     const grade = classify(clean, { sessionSecrecy: meta.sessionSecrecy ?? 1, cwd: meta.cwd })
-    out.push(makeItem(clean, { ...meta, grade, quote: clean }))
+    out.push(makeItem(clean, { ...meta, grade, quote: s.trim() }))
   }
   return out
 }
@@ -135,32 +160,40 @@ export function candidatesFromMessage(text, meta) {
 const CONCLUSION = /(结论|根因|问题在于|关键在于|原因|本质是|区别在于|建议|方案是|做法是|思路是|步骤是|需要注意的是|前提是|取决于|优势是|缺点是|所以|因此)/
 
 function stripMarkdown(s) {
-  return String(s || '')
-    .replace(/\*\*|__|`{1,3}/g, '')
-    .replace(/^#{1,6}\s*/, '')
-    .replace(/\s+/g, ' ')
-    .trim()
+  return cleanSentence(s)
 }
 
 /** 从助手回复里挑「结论型」句子，每条会话最多 maxPerSession 条。 */
 export function assistantCandidates(text, meta, maxPerSession = 5) {
   const out = []
-  for (const raw of splitSentences(stripMarkdown(text))) {
+  const source = String(text || '')
+    .replace(/```[\s\S]*?```/g, ' ') // 代码块不是结论
+  const sentences = splitSentences(source)
+  const history = []
+  for (const raw of sentences) {
     if (out.length >= maxPerSession) break
     const s = raw.trim()
-    if (s.length < 22 || s.length > 120) continue
-    if (/[?？]$/.test(s)) continue
-    if (/^(Answer|Structure|Step|Output)\b/i.test(s)) continue
-    if (/^\d+[.、)]/.test(s)) continue
-    if (s.includes('##') || s.includes('|')) continue
-    if (/(请停止|请说明|请确认|请先|请勿|请按照)/.test(s)) continue // 给模型的指令，不是知识
-    if (!CONCLUSION.test(s)) continue
-    if (isTaskInstruction(s)) continue
-    if (isNoiseText(s)) continue
+    const pushHistory = (v) => { history.push(v); if (history.length > 6) history.shift() }
+    if (s.length < 22 || s.length > 160) { pushHistory(s); continue }
+    if (/[?？]$/.test(s)) { pushHistory(s); continue }
+    if (/^(Answer|Structure|Step|Output)\b/i.test(s)) { pushHistory(s); continue }
+    if (/^\d+[.、)]/.test(s)) { pushHistory(s); continue }
+    if (s.includes('##') || s.includes('|')) { pushHistory(s); continue }
+    if (/(请停止|请说明|请确认|请先|请勿|请按照)/.test(s)) { pushHistory(s); continue } // 给模型的指令，不是知识
+    // 结论词命中才可能是知识；从句先补主语，补不出来就丢
+    const needConcl = CONCLUSION.test(s) || /(因为|所以|因此|否则|导致|前提|取决于|根因|本质)/.test(s)
+    const anchored = needConcl ? anchorClause(s, history.slice().reverse()) : null
+    pushHistory(s)
+    if (!anchored) continue
+    const body = anchored.text
+    if (body.length < 22 || body.length > 160) continue
+    if (!CONCLUSION.test(body) && !/(因为|所以|因此|否则|导致|前提|取决于|根因|本质)/.test(body)) continue
+    if (isTaskInstruction(body)) continue
+    if (isNoiseText(body)) continue
     // 没有领域词的「结论」多半是闲聊总结，必须带因果结构才算知识
-    if (!hasTechWord(s) && !/(因为|所以|因此|否则|导致|前提|取决于|根因|本质)/.test(s)) continue
-    const grade = classify(s, { sessionSecrecy: meta.sessionSecrecy ?? 1, cwd: meta.cwd })
-    out.push(makeItem(s, { ...meta, grade, quote: s, source: meta.source || 'assistant' }))
+    if (!hasTechWord(body) && !/(因为|所以|因此|否则|导致|前提|取决于|根因|本质)/.test(body)) continue
+    const grade = classify(body, { sessionSecrecy: meta.sessionSecrecy ?? 1, cwd: meta.cwd })
+    out.push(makeItem(body, { ...meta, grade, quote: s, source: meta.source || 'assistant' }))
   }
   return out
 }

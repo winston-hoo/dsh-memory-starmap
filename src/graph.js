@@ -38,6 +38,7 @@ export function initialStability(item) {
 
 /** 艾宾浩斯保留率 R 和显示亮度 b。 */
 export function brightness(star, item, now = Date.now()) {
+  // lastHit 为 0 表示「从未被召回」，回落到入库时间 at（衰减本该从入库算起）。
   const last = timeOf(star?.lastHit, 0) || timeOf(item?.lastHit, 0) || timeOf(item?.at, now);
   const age = Math.max(0, (now - last) / DAY);
   const S = Math.max(1, Number(star?.S) || initialStability(item || {}));

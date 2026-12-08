@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "本地记忆星图：把 dsh 会话与知识沉淀成可交互星图（关系看结构 / 银河看时间），判密级、贴标签、算时效、只整理不删除。",
   "license": "MIT",
-  "private": false,
+  "private": true,
   "type": "module",
   "main": "src/host.js",
   "exports": {
@@ -28,7 +28,12 @@
   },
   "scripts": {
     "build": "node scripts/build-client.mjs",
-    "test": "node --test \"test/*.test.js\""
+    "test": "node --test \"test/*.test.js\"",
+    "bench": "node scripts/bench-recall.mjs",
+    "bench:block": "node scripts/bench-block.mjs",
+    "bench:save": "node scripts/bench-block.mjs --save",
+    "audit:quality": "node scripts/audit-quality.mjs",
+    "rejudge": "node scripts/rejudge.mjs"
   },
   "files": [
     "src",
@@ -45,14 +50,5 @@
     "memory",
     "starmap",
     "local-first"
-  ],
-  "author": "Winston",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/winston-hoo/dsh-memory-starmap.git"
-  },
-  "homepage": "https://github.com/winston-hoo/dsh-memory-starmap#readme",
-  "bugs": {
-    "url": "https://github.com/winston-hoo/dsh-memory-starmap/issues"
-  }
+  ]
 }

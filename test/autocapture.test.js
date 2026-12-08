@@ -40,8 +40,8 @@ test('turn/end 后自动入库，并节流合并同轮多条', async () => {
   const ac = createAutoCapture({ ctx, getStore: () => store, cfg })
   const session = { id: 'sess-auto-1', meta: { cwd: 'D:/proj/demo' } }
 
-  ctx.emit('session/event', session, userMsg('我在做 internal-inventory，用 Spring Boot + Vue3'))
-  ctx.emit('session/event', session, userMsg('记住：旧门户站不要再迁移 React'))
+  ctx.emit('session/event', session, userMsg('我在做 asset-warning-system，用 Spring Boot + Vue3'))
+  ctx.emit('session/event', session, userMsg('记住：停车场平台不要再迁移 React'))
   ctx.emit('session/event', session, {
     type: 'assistant/message',
     time: Date.now(),
@@ -55,8 +55,8 @@ test('turn/end 后自动入库，并节流合并同轮多条', async () => {
   const items = store.all()
   assert.ok(items.length >= 2, `应至少入库 2 条，实际 ${items.length}`)
   assert.ok(items.every((it) => it.source === 'auto'), '来源应为 auto')
-  assert.ok(items.some((it) => it.text.includes('internal-inventory')))
-  assert.ok(items.some((it) => it.text.includes('门户')))
+  assert.ok(items.some((it) => it.text.includes('asset-warning-system')))
+  assert.ok(items.some((it) => it.text.includes('停车')))
 
   const stats = ac.stats()
   assert.ok(stats.captured >= 2)
@@ -64,7 +64,7 @@ test('turn/end 后自动入库，并节流合并同轮多条', async () => {
 
   // 同一句话再来一次：只合并，不新增
   const before = store.all().length
-  ctx.emit('session/event', session, userMsg('我在做 internal-inventory，用 Spring Boot + Vue3'))
+  ctx.emit('session/event', session, userMsg('我在做 asset-warning-system，用 Spring Boot + Vue3'))
   ctx.emit('session/event', session, { type: 'turn/end' })
   await wait(1750)
   assert.equal(store.all().length, before, '重复句应合并而不是新增')
@@ -91,9 +91,9 @@ test('陪聊会话（QQ 聊天）整段跳过', async () => {
   const ctx = makeCtx()
   const cfg = { autoCapture: true, defaultSecrecy: 1 }
   createAutoCapture({ ctx, getStore: () => store, cfg })
-  const session = { id: 'sess-auto-3', meta: { cwd: 'C:\\Users\\you\\Aurabot\\qq-chats' } }
+  const session = { id: 'sess-auto-3', meta: { cwd: 'C:\\Users\\demo\\aurabot\\qq-chats' } }
 
-  ctx.emit('session/event', session, userMsg('我在做 internal-inventory，用 Spring Boot'))
+  ctx.emit('session/event', session, userMsg('我在做 asset-warning-system，用 Spring Boot'))
   ctx.emit('session/event', session, { type: 'turn/end' })
   await wait(1750)
   assert.equal(store.all().length, 0, '陪聊会话不该自动记')

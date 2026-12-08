@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { contextOf, titleOf } from '../src/extract.js'
 
 test('项目名取 cwd 末段', () => {
-  assert.equal(contextOf('D:/work/acme-admin', ''), 'acme-admin')
+  assert.equal(contextOf('D:/work/youting', ''), 'youting')
   assert.equal(contextOf('D:\\work\\TgAgent', ''), 'TgAgent')
 })
 
@@ -15,9 +15,9 @@ test('通用目录名往上再找一层', () => {
 })
 
 test('问候语和系统提示不当锚点', () => {
-  assert.equal(contextOf('D:/work/acme-admin', '你好'), 'acme-admin')
-  assert.equal(contextOf('D:/work/acme-admin', '你是一位资深前端'), 'acme-admin')
-  assert.equal(contextOf('D:/work/acme-admin', '仓库：D:/x/park ——'), 'acme-admin')
+  assert.equal(contextOf('D:/work/youting', '你好'), 'youting')
+  assert.equal(contextOf('D:/work/youting', '你是一位资深前端'), 'youting')
+  assert.equal(contextOf('D:/work/youting', '仓库：D:/x/park ——'), 'youting')
 })
 
 test('URL 标题只留最后一段', () => {

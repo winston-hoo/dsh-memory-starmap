@@ -3,8 +3,16 @@
 // 用法：node scripts/demote-permanent.mjs [工作区路径] [--dry]
 import { openStore } from '../src/store.js'
 import { TIER_DAYS } from '../src/classify.js'
+// 默认作用域：当前工作区。脚本不写死任何人的本机路径。
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+function defaultWorkspace() {
+  return process.cwd() || join(homedir(), '.dsh', 'profiles', 'desktop')
+}
 
-const cwd = process.argv[2] || 'C:\\Users\\you\\.dsh\\profiles\\desktop'
+
+
+const cwd = process.argv[2] || defaultWorkspace()
 const dry = process.argv.includes('--dry')
 const DAY = 86400000
 

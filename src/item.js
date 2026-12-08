@@ -1,5 +1,13 @@
-// 一条记忆的构造与盖章。写入前一次性算完，之后只读。
+// 记忆的构造与盖章。写入前一次性算完，之后只读。
+// id 单调递增（同毫秒多次写入靠序号区分），保证「注入顺序 = at 顺序 = rowid 顺序」。
 import { createHash, randomUUID } from 'node:crypto'
+
+let lastStamp = 0
+let seq = 0
+function nextId(now) {
+  if (now > lastStamp) { lastStamp = now; seq = 0 } else seq += 1
+  return 'mem_' + now.toString(36) + (seq ? String.fromCharCode(96 + Math.min(26, seq)) : '') + '_' + randomUUID().slice(0, 4)
+}
 
 export function hashOf(item) {
   const payload = [
@@ -27,10 +35,11 @@ export function makeItem(text, {
   quote = '',
   at = Date.now(),
   by = 'rule',
+  now = Date.now(),
 } = {}) {
   const g = grade || {}
   const item = {
-    id: 'mem_' + Date.now().toString(36) + '_' + randomUUID().slice(0, 6),
+    id: nextId(now),
     text: String(text || '').trim(),
     region: g.region || 'knowledge',
     tags: Array.isArray(g.tags) ? g.tags : [],
@@ -38,7 +47,9 @@ export function makeItem(text, {
     secrecy: Number.isFinite(g.secrecy) ? g.secrecy : 1,
     importance: Number.isFinite(g.importance) ? g.importance : 0.5,
     at,
-    lastHit: at,
+    // lastHit 表示「被真正用过」——召回才算。入库时置 0，别拿入库时间冒充召回时间：
+    // 否则「从没被召回」和「刚入库」在数据上分不开（存量清洗曾经因此一条都判不出来）。
+    lastHit: 0,
     hitDays: 0,
     S: 0, // 由初始稳定度公式补，写库时若为 0 视为「按公式算」
     source,
@@ -49,13 +60,14 @@ export function makeItem(text, {
     context: String(context || '').trim(),
     quote: quote || item_text_of(text),
     hits: 0,
+    state: 'live', // live | outdated | superseded | dormant | archived
   }
   item.stamp = {
     v: 1,
-    at: Date.now(),
+    at: now,
     tier: item.tier,
     secrecy: item.secrecy,
-    expiresAt: g.expiresAt ?? (item.tier === 0 ? null : Date.now() + 30 * 86400000),
+    expiresAt: g.expiresAt ?? (item.tier === 0 ? null : now + 30 * 86400000),
     hash: hashOf(item),
     by,
   }
@@ -68,14 +80,14 @@ function item_text_of(text) {
 }
 
 /** 改动内容时重新盖章（只改章，不动原始 stamp.at 的来源语义）。 */
-export function restamp(item, by = 'user') {
+export function restamp(item, by = 'user', now = Date.now()) {
   item.stamp = {
     ...(item.stamp || {}),
     v: 1,
-    at: Date.now(),
+    at: now,
     tier: item.tier,
     secrecy: item.secrecy,
-    expiresAt: item.tier === 0 ? null : (item.stamp?.expiresAt ?? Date.now() + 30 * 86400000),
+    expiresAt: item.tier === 0 ? null : (item.stamp?.expiresAt ?? now + 30 * 86400000),
     hash: hashOf(item),
     by,
   }
@@ -83,11 +95,50 @@ export function restamp(item, by = 'user') {
 }
 
 /** 追加一条修订流水，改内容不改历史。 */
-export function revise(item, field, to, by = 'user') {
+export function revise(item, field, to, by = 'user', now = Date.now()) {
   const from = item[field]
   if (JSON.stringify(from) === JSON.stringify(to)) return item
   item.revisions = Array.isArray(item.revisions) ? item.revisions : []
-  item.revisions.push({ at: Date.now(), by, field, from, to })
+  item.revisions.push({ at: now, by, field, from, to })
   item[field] = to
   return item
+}
+
+/**
+ * 生命周期状态机。state 是**派生**字段：只要时间戳还在，状态就能重算出来，
+ * 所以老库不用迁移——读的时候按时间戳推一遍即可。
+ *
+ *   live ──(被新结论推翻)──→ superseded ──(可唤醒)──→ live
+ *   live ──(sweep 判定休眠)──→ dormant ──(命中/唤醒)──→ live
+ *   live/dormant/superseded ──(归档)──→ archived
+ */
+const ORDER = { archived: 4, dormant: 3, superseded: 2, outdated: 1, live: 0 }
+
+export function stateOf(it) {
+  if (it.archivedAt) return 'archived'
+  if (it.dormantAt) return 'dormant'
+  if (it.supersededBy) return 'superseded'
+  if (it.invalidAt) return 'outdated'
+  return 'live'
+}
+
+/** 状态推进：只能往「更不活跃」走，除非显式唤醒。返回是否真的变了。 */
+export function advance(item, state, now = Date.now()) {
+  const from = stateOf(item)
+  if (state === 'live') {
+    let changed = false
+    for (const key of ['archivedAt', 'dormantAt', 'invalidAt', 'supersededBy']) {
+      if (item[key] !== undefined) { delete item[key]; changed = true }
+    }
+    if (changed) restamp(item, 'user', now)
+    item.state = 'live'
+    return changed
+  }
+  if ((ORDER[state] ?? 0) <= (ORDER[from] ?? 0)) return false
+  if (state === 'archived') item.archivedAt = now
+  if (state === 'dormant') item.dormantAt = now
+  if (state === 'outdated') item.invalidAt = now
+  restamp(item, 'user', now)
+  item.state = state
+  return true
 }

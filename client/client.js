@@ -241,6 +241,21 @@ window.__ModuleLoader__.load({
   .ms-chip.core { background: rgba(255, 209, 102, .18); color: #ffd166; }
   .ms-chip.knowledge { background: rgba(127, 178, 240, .18); color: #9dc6f5; }
 }
+
+/* 恢复包：等宽、可选中、不抢视觉 */
+.ms-packet {
+  margin: 0 0 14px;
+  padding: 14px 16px;
+  max-height: 46vh;
+  overflow: auto;
+  border-radius: 12px;
+  background: var(--ms-foam);
+  color: var(--ms-text);
+  font: 12.5px/1.7 ui-monospace, SFMono-Regular, Consolas, monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
 `
     
 
@@ -2092,6 +2107,15 @@ function LibraryPage({ toast, onChanged }) {
     if (r.ok) { load(); onChanged?.() }
   }
 
+  // 被推翻的旧条目：点「查新」把取代它的那条捞出来，而不是让人自己去搜
+  const showSuccessor = async (item) => {
+    const r = await get('/memory/get?id=' + encodeURIComponent(item.supersededBy))
+    if (!r.ok || !r.item) { toast(r.message || '取代它的那条也不在了', 'err'); return }
+    const now = r.item
+    toast(`现在以「${String(now.text).slice(0, 40)}」为准`, 'ok')
+    setRevealed((cur) => ({ ...cur, [now.id]: now.text }))
+  }
+
   const remove = async (item) => {
     if (!window.confirm('彻底删除这条记忆？这一步不可恢复。')) return
     const r = await post('/memory/graph/remove', { id: item.id })
@@ -2109,7 +2133,7 @@ function LibraryPage({ toast, onChanged }) {
       h('select', { className: 'ab-input sm', style: { width: 104 }, value: secrecy, onChange: (e) => { setSecrecy(e.target.value); setPage(0) } },
         [['', '全部密级'], ['0', 'L0'], ['1', 'L1'], ['2', 'L2'], ['3', 'L3']].map(([v, t]) => h('option', { key: v, value: v }, t))),
       h('select', { className: 'ab-input sm', style: { width: 104 }, value: state, onChange: (e) => { setState(e.target.value); setPage(0) } },
-        [['', '全部状态'], ['live', '存活'], ['fading', '快忘了'], ['outdated', '当时'], ['dormant', '休眠'], ['archived', '归档']].map(([v, t]) => h('option', { key: v, value: v }, t))),
+        [['', '全部状态'], ['live', '存活'], ['fading', '快忘了'], ['outdated', '当时'], ['superseded', '已被推翻'], ['dormant', '休眠'], ['archived', '归档']].map(([v, t]) => h('option', { key: v, value: v }, t))),
       h('button', { type: 'button', className: 'ms-btn', onClick: load }, busy ? '读取中…' : '刷新'),
       h('span', { className: 'ms-grow' }),
       h('span', { className: 'ab-muted ab-small' }, `共 ${data.total || 0} 条`),
@@ -2117,7 +2141,7 @@ function LibraryPage({ toast, onChanged }) {
 
     h('div', { className: 'ms-rows' }, (data.list || []).map((item) => {
       const isEdit = edit && edit.id === item.id
-      return h('div', { key: item.id, className: 'ms-row' + (item.archivedAt ? ' dead' : item.invalidAt ? ' old' : '') },
+      return h('div', { key: item.id, className: 'ms-row' + (item.archivedAt ? ' dead' : item.invalidAt || item.supersededBy ? ' old' : '') },
         h('div', { className: 'ms-rowmain' },
           isEdit
             ? h('textarea', { className: 'ab-input ms-edit', value: edit.text, onChange: (e) => setEdit({ ...edit, text: e.target.value }) })
@@ -2141,6 +2165,7 @@ function LibraryPage({ toast, onChanged }) {
             h('span', { className: 'ms-chip s' + (item.secrecy ?? 1) }, SECRECY_LABEL[item.secrecy ?? 1]),
             h('span', { className: 'ms-chip' }, TIER_LABEL[item.tier] || '一般'),
             item.invalidAt ? h('span', { className: 'ms-chip warn' }, '当时') : null,
+            item.supersededBy ? h('span', { className: 'ms-chip warn', title: '后来被新的结论取代了，点「查新」看现在用哪个' }, '已被推翻') : null,
             item.archivedAt ? h('span', { className: 'ms-chip dead' }, '归档') : null,
             (item.tags || []).map((t) => h('span', { key: 't' + t, className: 'ms-tag' }, t)),
             h('span', { className: 'ms-time' }, new Date(item.at || Date.now()).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }))
@@ -2159,6 +2184,9 @@ function LibraryPage({ toast, onChanged }) {
         ),
         h('div', { className: 'ms-rowops' },
           isEdit ? null : h('button', { type: 'button', className: 'ms-btn sm', onClick: () => setEdit({ ...item, tags: item.tags || [] }) }, '改'),
+          item.supersededBy
+            ? h('button', { type: 'button', className: 'ms-btn sm', onClick: () => showSuccessor(item) }, '查新')
+            : null,
           item.dormantAt || item.archivedAt
             ? h('button', { type: 'button', className: 'ms-btn sm', onClick: () => toggleState(item, 'wake') }, '唤醒')
             : h('button', { type: 'button', className: 'ms-btn sm', onClick: () => toggleState(item, 'sleep') }, '休眠'),
@@ -2173,6 +2201,100 @@ function LibraryPage({ toast, onChanged }) {
       h('span', { className: 'ab-muted ab-small' }, `${page + 1} / ${totalPages}`),
       h('button', { type: 'button', className: 'ms-btn sm', disabled: page + 1 >= totalPages, onClick: () => setPage(page + 1) }, '下一页')
     )
+  )
+}
+
+// ---------------- 恢复包页 ----------------
+
+const RECOVER_MODES = [
+  ['wip', '手头在做的'],
+  ['handoff', '约束与约定'],
+  ['origin', '结论与根因'],
+]
+
+function RecoverPage({ toast }) {
+  const [mode, setMode] = useState('wip')
+  const [packet, setPacket] = useState(null)
+  const [busy, setBusy] = useState(false)
+
+  const load = useCallback(async (m) => {
+    setBusy(true)
+    const r = await get('/recover?mode=' + encodeURIComponent(m))
+    setBusy(false)
+    if (r.ok) setPacket(r)
+    else toast(r.message || '生成失败', 'err')
+  }, [toast])
+
+  useEffect(() => { load(mode) }, [load, mode])
+
+  return h('div', { className: 'ms-lib' },
+    h('div', { className: 'ms-bar' },
+      h('div', { className: 'ms-tabs' }, RECOVER_MODES.map(([v, t]) => h('button', {
+        key: v, type: 'button', className: 'ms-tab' + (mode === v ? ' on' : ''), onClick: () => setMode(v),
+      }, t))),
+      h('span', { className: 'ms-grow' }),
+      h('span', { className: 'ab-muted ab-small' }, packet ? `${packet.count} 条 / ${packet.chars} 字` : '—'),
+      h('button', { type: 'button', className: 'ms-btn', onClick: () => load(mode) }, busy ? '生成中…' : '重新生成'),
+      h('button', {
+        type: 'button',
+        className: 'ms-btn primary',
+        onClick: async () => {
+          const text = packet?.text || ''
+          try {
+            await navigator.clipboard.writeText(text)
+            toast('已复制，压缩后粘回对话即可', 'ok')
+          } catch { toast('复制失败，手动选中下面的文本复制', 'err') }
+        },
+      }, '复制')
+    ),
+    h('p', { className: 'ab-muted ab-small', style: { margin: '4px 0 10px' } },
+      '上下文被压缩后，这段文本能把现场捞回来：它只是记忆的原话引用，不是新的指令。'),
+    h('pre', { className: 'ms-packet' }, busy ? '生成中…' : (packet?.text || '（还没有可打包的现场）')),
+    (packet?.items || []).length
+      ? h('div', { className: 'ms-rows' }, packet.items.map((it) => h('div', { key: it.id, className: 'ms-row' },
+        h('div', { className: 'ms-rowmain' },
+          h('div', { className: 'ms-text' }, it.text),
+          h('div', { className: 'ms-meta' },
+            h('span', { className: 'ms-chip ' + (it.region || 'knowledge') }, REGION_LABEL[it.region] || '知识'),
+            it.context ? h('span', { className: 'ms-ctx' }, it.context) : null,
+            h('span', { className: 'ms-time' }, new Date(it.at || Date.now()).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }))
+          )
+        ))))
+      : null
+  )
+}
+
+// ---------------- 审计页 ----------------
+
+function AuditPage({ toast }) {
+  const [list, setList] = useState([])
+  const [busy, setBusy] = useState(false)
+
+  const load = useCallback(async () => {
+    setBusy(true)
+    const r = await get('/audit?limit=200')
+    setBusy(false)
+    if (r.ok) setList(r.list || [])
+    else toast(r.message || '读取失败', 'err')
+  }, [toast])
+
+  useEffect(() => { load() }, [load])
+
+  return h('div', { className: 'ms-lib' },
+    h('div', { className: 'ms-bar' },
+      h('span', { className: 'ab-muted ab-small' }, '每一次写入、修改、休眠、归档、看机密、导出都留了痕，删记忆也删不掉这些记录。'),
+      h('span', { className: 'ms-grow' }),
+      h('span', { className: 'ab-muted ab-small' }, `${list.length} 条`),
+      h('button', { type: 'button', className: 'ms-btn', onClick: load }, busy ? '读取中…' : '刷新')
+    ),
+    h('div', { className: 'ms-rows' }, list.map((row, i) => h('div', { key: (row.at || 0) + '-' + i, className: 'ms-row' },
+      h('div', { className: 'ms-rowmain' },
+        h('div', { className: 'ms-text' }, h('b', null, row.kind || row.action || '?'), '　', JSON.stringify(row.detail || {})),
+        h('div', { className: 'ms-meta' },
+          h('span', { className: 'ms-time' }, new Date(row.at || Date.now()).toLocaleString('zh-CN', { hour12: false }))
+        )
+      )))),
+    !list.length ? h('div', { className: 'ab-empty' }, h('div', { className: 'big' }, '🗒'), busy ? '正在读…' : '还没有审计记录') : null
   )
 }
 
@@ -2369,12 +2491,14 @@ function Page() {
       h('div', { className: 'ms-headright' }, h(Tab, {
         value: tab,
         onChange: setTab,
-        options: [{ value: 'graph', label: '星图' }, { value: 'library', label: '记忆库' }, { value: 'settings', label: '设置' }],
+        options: [{ value: 'graph', label: '星图' }, { value: 'library', label: '记忆库' }, { value: 'recover', label: '恢复包' }, { value: 'audit', label: '审计' }, { value: 'settings', label: '设置' }],
       }))
     ),
     h('div', { className: 'ms-body' },
       tab === 'graph' ? h(StarPage, { key: 'g' + version, toast, onChanged: bump }) : null,
       tab === 'library' ? h(LibraryPage, { key: 'l' + version, toast, onChanged: bump }) : null,
+      tab === 'recover' ? h(RecoverPage, { key: 'r' + version, toast, onChanged: bump }) : null,
+      tab === 'audit' ? h(AuditPage, { key: 'a' + version, toast, onChanged: bump }) : null,
       tab === 'settings' ? h(SettingsPage, { key: 's' + version, toast, onChanged: bump }) : null
     )
   )

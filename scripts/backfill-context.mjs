@@ -3,8 +3,16 @@
 import { listLogs, readLog } from '../src/session-files.js'
 import { titleOf, contextOf } from '../src/extract.js'
 import { openStore } from '../src/store.js'
+// 默认作用域：当前工作区。脚本不写死任何人的本机路径。
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+function defaultWorkspace() {
+  return process.cwd() || join(homedir(), '.dsh', 'profiles', 'desktop')
+}
 
-const cwd = process.argv[2] || 'C:\\Users\\you\\.dsh\\profiles\\desktop'
+
+
+const cwd = process.argv[2] || defaultWorkspace()
 const force = process.argv.includes('--force')
 
 const titles = new Map()

@@ -7,12 +7,20 @@ import { join } from 'node:path'
 // 只读评估：对某个工作区的库跑召回打分 + 抽样，不改动任何数据。
 const argCwd = process.argv.find((a) => a.startsWith('--cwd='))?.slice(6)
 const { workspaceSlug } = await import('../src/store.js')
-const DB = join(homedir(), '.dsh', 'plugins-data', 'memory-starmap', workspaceSlug(argCwd || 'C:/Users/you/.dsh/profiles/desktop'), 'memory.sqlite')
+const DB = join(homedir(), '.dsh', 'plugins-data', 'memory-starmap', workspaceSlug(argCwd || defaultWorkspace()), 'memory.sqlite')
 const db = new DatabaseSync(DB, { readOnly: true })
 const rows = db.prepare('SELECT json FROM items').all().map((r) => JSON.parse(r.json))
 db.close()
 
 import { recall } from '../src/tools.js'
+// 默认作用域：当前工作区。脚本不写死任何人的本机路径。
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+function defaultWorkspace() {
+  return process.cwd() || join(homedir(), '.dsh', 'profiles', 'desktop')
+}
+
+
 
 const fakeStore = { all: () => rows }
 

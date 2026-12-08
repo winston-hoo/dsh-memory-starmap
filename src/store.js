@@ -1,14 +1,18 @@
 // 本地存储：按工作区一本库，SQLite 单文件。不联网、不外传。
 // 目录：~/.dsh/plugins-data/memory-starmap/<workspace-slug>/memory.sqlite
+//
+// 这一层的职责只有三件：把 json 存稳、把常用查询压到 SQL 里、保证「只整理不删除」。
+// 检索排序不在这里——排序和倒排索引是同一条链（index-db.js + tools.js）。
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { brightness } from './graph.js'
+import { stateOf } from './item.js'
 
 const ROOT = join(homedir(), '.dsh', 'plugins-data', 'memory-starmap')
-const SCHEMA = 1
+const SCHEMA = 2
 
 /** 工作区 → 目录名：先规范化再哈希，避免 `D:\x` 与 `D:/x` 被当成两个工作区。 */
 export function workspaceSlug(cwd) {
@@ -57,9 +61,43 @@ export class MemoryStore {
       CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS audit_kind ON audit(kind, at DESC);
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, json TEXT NOT NULL);
-      PRAGMA user_version = ${SCHEMA};
       COMMIT;
     `)
+    // 投影列：让「按状态筛、按时间排、按项目捞」走索引，不用全表 parse JSON
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS item_fields (
+          id TEXT PRIMARY KEY,
+          at INTEGER NOT NULL DEFAULT 0,
+          last_hit INTEGER NOT NULL DEFAULT 0,
+          tier INTEGER NOT NULL DEFAULT 2,
+          secrecy INTEGER NOT NULL DEFAULT 1,
+          region TEXT NOT NULL DEFAULT 'knowledge',
+          context TEXT NOT NULL DEFAULT '',
+          state TEXT NOT NULL DEFAULT 'live',
+          hash TEXT NOT NULL DEFAULT '',
+          text TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS item_fields_at ON item_fields(at DESC);
+        CREATE INDEX IF NOT EXISTS item_fields_state ON item_fields(state, at DESC);
+        CREATE INDEX IF NOT EXISTS item_fields_ctx ON item_fields(context);
+        CREATE INDEX IF NOT EXISTS item_fields_hash ON item_fields(hash);
+      `)
+      const rows = this.db.prepare('SELECT json FROM items').all()
+      const ins = this.db.prepare(`INSERT INTO item_fields (id, at, last_hit, tier, secrecy, region, context, state, hash, text)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET at=excluded.at, last_hit=excluded.last_hit, tier=excluded.tier, secrecy=excluded.secrecy,
+          region=excluded.region, context=excluded.context, state=excluded.state, hash=excluded.hash, text=excluded.text`)
+      for (const row of rows) {
+        try { ins.run(...fieldsOf(JSON.parse(row.json))) } catch {}
+      }
+      this.db.exec(`PRAGMA user_version = ${SCHEMA}`)
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
   }
 
   close() {
@@ -73,9 +111,40 @@ export class MemoryStore {
     return this.db.prepare('SELECT json FROM items ORDER BY rowid').all().map((r) => JSON.parse(r.json))
   }
 
+  /** 只要 id + 正文等热字段，用于批量展示/星图，比 all() 省一半内存。 */
+  idTexts(limit = 0) {
+    const sql = 'SELECT id, text, at, region, state, secrecy, hash FROM item_fields ORDER BY at DESC' + (limit > 0 ? ' LIMIT ' + Math.floor(limit) : '')
+    return this.db.prepare(sql).all()
+  }
+
+  /** 存量修复用：一次拿到判级要用的全部热字段 + 召回计数，避免为了几十条把全库 parse。 */
+  classifyRows() {
+    return this.db.prepare(`SELECT id, text, at, last_hit, tier, secrecy, region, context, state, hash
+      FROM item_fields ORDER BY at DESC`).all()
+  }
+
+  /** 只改热字段里的几列（存量修复用，不动 json 正文）。 */
+  patchFields(id, patch = {}) {
+    const sets = []
+    const args = []
+    for (const [col, val] of Object.entries(patch)) {
+      if (!['tier', 'region', 'state', 'secrecy'].includes(col)) continue
+      sets.push(col + ' = ?')
+      args.push(val)
+    }
+    if (!sets.length) return 0
+    return this.db.prepare(`UPDATE item_fields SET ${sets.join(', ')} WHERE id = ?`).run(...args, String(id)).changes
+  }
+
   get(id) {
     const row = this.db.prepare('SELECT json FROM items WHERE id = ?').get(String(id))
     return row ? JSON.parse(row.json) : null
+  }
+
+  findByHash(hash) {
+    if (!hash) return null
+    const hit = this.db.prepare('SELECT json FROM items WHERE id = (SELECT id FROM item_fields WHERE hash = ? LIMIT 1)').get(String(hash))
+    return hit ? JSON.parse(hit.json) : null
   }
 
   /** 全量原子写入（导入、批量修复用）。 */
@@ -91,6 +160,7 @@ export class MemoryStore {
       this.db.exec('ROLLBACK')
       throw error
     }
+    this.reindexFields(list)
     return list.length
   }
 
@@ -98,6 +168,11 @@ export class MemoryStore {
     if (!item || typeof item.id !== 'string' || !item.id) throw new Error('记忆缺少 id')
     this.db.prepare('INSERT INTO items (id, json) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json')
       .run(item.id, JSON.stringify(item))
+    this.db.prepare(`INSERT INTO item_fields (id, at, last_hit, tier, secrecy, region, context, state, hash, text)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET at=excluded.at, last_hit=excluded.last_hit, tier=excluded.tier, secrecy=excluded.secrecy,
+        region=excluded.region, context=excluded.context, state=excluded.state, hash=excluded.hash, text=excluded.text`)
+      .run(...fieldsOf(item))
     return item
   }
 
@@ -112,61 +187,110 @@ export class MemoryStore {
       this.db.exec('ROLLBACK')
       throw error
     }
+    this.reindexFields(items)
     return items.length
   }
 
   remove(id) {
-    return this.db.prepare('DELETE FROM items WHERE id = ?').run(String(id)).changes > 0
+    const key = String(id)
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db.prepare('DELETE FROM item_fields WHERE id = ?').run(key)
+      const changes = this.db.prepare('DELETE FROM items WHERE id = ?').run(key).changes
+      this.db.exec('COMMIT')
+      return changes > 0
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  reindexFields(items) {
+    const list = Array.isArray(items) ? items : []
+    if (!list.length) return 0
+    const ins = this.db.prepare(`INSERT INTO item_fields (id, at, last_hit, tier, secrecy, region, context, state, hash, text)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET at=excluded.at, last_hit=excluded.last_hit, tier=excluded.tier, secrecy=excluded.secrecy,
+        region=excluded.region, context=excluded.context, state=excluded.state, hash=excluded.hash, text=excluded.text`)
+    for (const item of list) if (item?.id) ins.run(...fieldsOf(item))
+    return list.length
   }
 
   // ---------- 查询 ----------
 
-  page({ page = 0, size = 20, q = '', region = '', secrecy = '', state = '' } = {}) {
+  /**
+   * 面板用的分页查询。走 item_fields 筛，只把选中的那 20 条 parse 成完整 json。
+   * state 支持 live/dormant/outdated/superseded/archived/fading（fading = 亮但快灭）。
+   */
+  page({ page = 0, size = 20, q = '', region = '', secrecy = '', state = '', now = Date.now() } = {}) {
+    const take = Math.max(1, Math.min(500, Number(size) || 20))
+    const skip = Math.max(0, Number(page) || 0) * take
+    const where = []
+    const params = []
+    if (region) { where.push('region = ?'); params.push(String(region)) }
+    if (secrecy !== '' && secrecy !== null && secrecy !== undefined) { where.push('secrecy = ?'); params.push(Number(secrecy)) }
+    const st = String(state || '')
+    // 状态是派生量：和 sweep 用同一个 now，跨天/跨测试才不会一个说活一个说睡
+    const hasInvalid = `COALESCE(json_extract(i.json, '$.invalidAt'), NULL) IS NOT NULL`
+    const hasArchived = `COALESCE(json_extract(i.json, '$.archivedAt'), NULL) IS NOT NULL`
+    const hasDormant = `COALESCE(json_extract(i.json, '$.dormantAt'), NULL) IS NOT NULL`
+    const hasSuperseded = `COALESCE(json_extract(i.json, '$.supersededBy'), NULL) IS NOT NULL`
+    if (st === 'live') where.push(`NOT ${hasArchived} AND NOT ${hasDormant} AND NOT ${hasInvalid} AND NOT ${hasSuperseded}`)
+    else if (st === 'dormant') where.push(`${hasDormant} AND NOT ${hasArchived}`)
+    else if (st === 'outdated') where.push(`${hasInvalid} AND NOT ${hasArchived}`)
+    else if (st === 'superseded') where.push(`${hasSuperseded} AND NOT ${hasArchived}`)
+    else if (st === 'archived') where.push(hasArchived)
+    else if (st && st !== 'all' && st !== 'fading') where.push('state = ?', params.push(st))
+
+    const clause = where.length ? ' WHERE ' + where.join(' AND ') : ''
     const kw = String(q || '').trim().toLowerCase()
-    const minSecrecy = secrecy === '' ? null : Number(secrecy)
-    const all = this.all().filter((it) => {
-      if (region && it.region !== region) return false
-      if (minSecrecy !== null && Number(it.secrecy) !== minSecrecy) return false
-      if (state === 'live' && (it.invalidAt || it.archivedAt || it.dormantAt)) return false
-      if (state === 'outdated' && !it.invalidAt) return false
-      if (state === 'archived' && !it.archivedAt) return false
-      if (state === 'dormant' && (!it.dormantAt || it.archivedAt)) return false
-      if (state === 'fading') {
+    const base = `FROM item_fields f JOIN items i ON i.id = f.id`
+    let ids
+    if (kw) {
+      // 搜索走 LIKE 只是为了「面板里翻条」；模型召回走倒排索引，两者不混用
+      const hits = this.db.prepare(`SELECT f.id FROM item_fields f JOIN items i ON i.id = f.id${clause}${clause ? ' AND' : ' WHERE'} lower(f.text) LIKE ? ORDER BY f.at DESC`).all(...params, `%${kw}%`)
+      ids = hits.map((r) => r.id)
+    } else {
+      ids = this.db.prepare(`SELECT f.id ${base}${clause} ORDER BY f.at DESC`).all(...params).map((r) => r.id)
+    }
+
+    let total = ids.length
+    let slice = ids.slice(skip, skip + take)
+    if (st === 'fading') {
+      slice = slice.filter((id) => {
+        const it = this.get(id)
+        if (!it) return false
         if (it.archivedAt || it.dormantAt || Number(it.tier) === 0) return false
-        if (brightness({ S: it.S, lastHit: it.lastHit }, it) >= 0.35) return false
-      }
-      if (kw) {
-        const hay = [it.text, ...(it.tags || []), it.quote || ''].join(' ').toLowerCase()
-        if (!hay.includes(kw)) return false
-      }
-      return true
-    })
-    all.sort((a, b) => (b.at || 0) - (a.at || 0))
-    const total = all.length
-    const start = Math.max(0, Number(page) || 0) * Math.max(1, Number(size) || 20)
-    return { total, page: Number(page) || 0, size: Number(size) || 20, list: all.slice(start, start + (Number(size) || 20)) }
+        return brightness({ S: it.S, lastHit: it.lastHit }, it, now) < 0.35
+      })
+      total = slice.length + skip
+    }
+    const list = slice.map((id) => this.get(id)).filter(Boolean)
+    return { total, page: Math.max(0, Number(page) || 0), size: take, list }
   }
 
+  /** 计数走 SQL，不再为了一个数字把全库 parse 一遍。 */
   stats(now = Date.now()) {
-    const all = this.all()
-    const count = (fn) => all.filter(fn).length
+    const q = (sql) => this.db.prepare(sql).get()?.n || 0
     const byRegion = {}
     const bySecrecy = {}
-    for (const it of all) {
-      byRegion[it.region || 'knowledge'] = (byRegion[it.region || 'knowledge'] || 0) + 1
-      bySecrecy[it.secrecy ?? 1] = (bySecrecy[it.secrecy ?? 1] || 0) + 1
-    }
+    for (const row of this.db.prepare('SELECT region, COUNT(*) n FROM item_fields GROUP BY region').all()) byRegion[row.region] = row.n
+    for (const row of this.db.prepare('SELECT secrecy, COUNT(*) n FROM item_fields GROUP BY secrecy').all()) bySecrecy[row.secrecy] = row.n
+    const total = q('SELECT COUNT(*) n FROM item_fields') || q('SELECT COUNT(*) n FROM items')
     return {
-      total: all.length,
-      live: count((it) => !it.invalidAt && !it.archivedAt && !it.dormantAt),
-      dormant: count((it) => Boolean(it.dormantAt) && !it.archivedAt),
-      outdated: count((it) => Boolean(it.invalidAt) && !it.archivedAt),
-      archived: count((it) => Boolean(it.archivedAt)),
-      permanent: count((it) => it.tier === 0),
-      sessions: new Set(all.map((it) => it.sessionId).filter(Boolean)).size,
+      total,
+      live: q("SELECT COUNT(*) n FROM item_fields WHERE state = 'live'"),
+      dormant: q("SELECT COUNT(*) n FROM item_fields WHERE state = 'dormant'"),
+      outdated: q("SELECT COUNT(*) n FROM item_fields WHERE state IN ('outdated','superseded')"),
+      superseded: q("SELECT COUNT(*) n FROM item_fields WHERE state = 'superseded'"),
+      archived: q("SELECT COUNT(*) n FROM item_fields WHERE state = 'archived'"),
+      permanent: q('SELECT COUNT(*) n FROM item_fields WHERE tier = 0'),
+      sessions: q("SELECT COUNT(DISTINCT json_extract(json, '$.sessionId')) n FROM items WHERE json_extract(json, '$.sessionId') IS NOT NULL"),
       byRegion,
       bySecrecy,
-      lastWriteAt: all.reduce((m, it) => Math.max(m, it.stamp?.at || it.at || 0), 0),
+      lastWriteAt: (() => {
+        try { return this.db.prepare('SELECT MAX(json_extract(json, \'$.stamp.at\')) n FROM items').get()?.n || 0 } catch { return now }
+      })(),
     }
   }
 
@@ -207,4 +331,26 @@ export class MemoryStore {
     return this.db.prepare('SELECT at, kind, detail FROM audit ORDER BY id DESC LIMIT ?').all(Math.max(1, Math.min(500, Number(limit) || 50)))
       .map((r) => ({ at: r.at, kind: r.kind, detail: (() => { try { return JSON.parse(r.detail) } catch { return r.detail } })() }))
   }
+
+  /** 审计汇总：面板的「治理」页要看各动作次数和最近一次。 */
+  auditSummary(days = 30) {
+    const since = Date.now() - Math.max(1, days) * 86400000
+    const rows = this.db.prepare('SELECT kind, COUNT(*) n, MAX(at) last FROM audit WHERE at >= ? GROUP BY kind ORDER BY n DESC').all(since)
+    return rows.map((r) => ({ kind: r.kind, count: r.n, lastAt: r.last }))
+  }
+}
+
+function fieldsOf(item) {
+  return [
+    String(item.id),
+    Number(item.at) || 0,
+    Number(item.lastHit) || 0,
+    Number.isFinite(item.tier) ? item.tier : 2,
+    Number.isFinite(item.secrecy) ? item.secrecy : 1,
+    item.region || 'knowledge',
+    item.context || '',
+    stateOf(item),
+    item.stamp?.hash || '',
+    String(item.text || ''),
+  ]
 }

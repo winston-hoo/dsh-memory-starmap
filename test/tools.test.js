@@ -25,7 +25,7 @@ test('memory_write 入库并判级', async () => {
   const write = tools.registry.get('memory_write')
   assert.ok(write, 'memory_write 已注册')
 
-  const r1 = await write.execute({ text: '我在做 internal-inventory，用 Spring Boot + Vue3' })
+  const r1 = await write.execute({ text: '我在做 asset-warning-system，用 Spring Boot + Vue3' })
   assert.equal(r1.ok, true)
   assert.match(r1.message, /已写入记忆/)
   const all = store.all()
@@ -34,7 +34,7 @@ test('memory_write 入库并判级', async () => {
   assert.equal(all[0].grade, undefined)
   assert.ok(all[0].stamp.hash)
 
-  const r2 = await write.execute({ text: '我的 API key 是 sk-fake-0000000000', importance: 0.9 })
+  const r2 = await write.execute({ text: '我的 API key 是 sk-abcdefgh12345', importance: 0.9 })
   assert.equal(store.all().length, 2)
   const secret = store.all().find((x) => x.text.includes('API key'))
   assert.equal(secret.secrecy, 3, '凭据应判 L3')
@@ -51,21 +51,21 @@ test('memory_recall 命中并刷新 lastHit，默认排除 L3', async () => {
   registerTools(tools, { getStore: () => store, getCwd: () => cwd, cfg: { defaultSecrecy: 1 } })
 
   const write = tools.registry.get('memory_write')
-  await write.execute({ text: '旧门户站不要迁移 React，测试不足风险太大', region: 'knowledge', tags: ['legacy-portal'] })
-  await write.execute({ text: '我在写一部长篇小说，主线是守城的人怎么守住一座城', region: 'core' })
+  await write.execute({ text: '停车场平台不要迁移 React，测试不足风险太大', region: 'knowledge', tags: ['park_platform'] })
+  await write.execute({ text: '关山灯写到第十一卷了，男主陈牧云守护铁门关', region: 'core' })
   await write.execute({ text: '我的密码是 hunter2，别外传' })
 
   const recall = tools.registry.get('memory_recall')
-  const hit = await recall.execute({ query: '旧门户站 React 迁移' })
+  const hit = await recall.execute({ query: '停车场 React 迁移' })
   assert.equal(hit.ok, true)
-  assert.ok(hit.items.length >= 1, '应召回旧门户站相关')
+  assert.ok(hit.items.length >= 1, '应召回停车场相关')
   assert.ok(hit.items.every((x) => x.secrecy < 3), '默认不返回 L3')
   assert.match(hit.text, /相关记忆 \d+ 条/)
 
   const withSecret = await recall.execute({ query: '密码', includeSecret: true })
   assert.ok(withSecret.items.some((x) => x.secrecy === 3), 'includeSecret 时返回 L3')
 
-  const before = store.all().find((x) => x.text.includes('门户'))
+  const before = store.all().find((x) => x.text.includes('停车场'))
   assert.ok(before.lastHit > 0)
   const again = store.all().find((x) => x.id === before.id)
   assert.ok((again.hits || 0) >= 1, '命中后 hits 增加')
@@ -98,7 +98,7 @@ test.after(() => {
 })
 
 test('写记忆时带锚点，召回结果里能看见出处', async () => {
-  const cwd = 'D:/__starmap_context_test__/acme-admin'
+  const cwd = 'D:/__starmap_context_test__/youting'
   const store = openStore(cwd)
   store.replaceAll([])
   const tools = makeTools()
@@ -106,24 +106,24 @@ test('写记忆时带锚点，召回结果里能看见出处', async () => {
 
   const write = tools.registry.get('memory_write')
   const r = await write.execute({
-    text: '后台管理页面要新增主账号字段，权限按园区隔离',
-    context: 'acme-admin · 主账号字段',
+    text: '物业管理员页面要新增主管理员字段，权限按园区隔离',
+    context: 'youting · 主管理员字段',
   })
   assert.equal(r.ok, true)
   const saved = store.get(r.id)
-  assert.equal(saved.context, 'acme-admin · 主账号字段')
+  assert.equal(saved.context, 'youting · 主管理员字段')
 
   // 不传 context 时按 cwd 末段推断
   const r2 = await write.execute({ text: '这个后台用的是 Vue3 加 Element Plus' })
-  assert.equal(store.get(r2.id).context, 'acme-admin')
+  assert.equal(store.get(r2.id).context, 'youting')
 
   const recall = tools.registry.get('memory_recall')
-  const hit = await recall.execute({ query: '主账号字段 权限' })
+  const hit = await recall.execute({ query: '主管理员字段 权限' })
   assert.ok(hit.items.length >= 1)
-  assert.equal(hit.items[0].context, 'acme-admin · 主账号字段')
-  assert.match(hit.text, /〔acme-admin · 主账号字段〕/, '召回文本里要带出处')
+  assert.equal(hit.items[0].context, 'youting · 主管理员字段')
+  assert.match(hit.text, /〔youting · 主管理员字段〕/, '召回文本里要带出处')
 
   // 锚点也参与关键词匹配：按项目名能搜到
-  const byProject = await recall.execute({ query: 'acme-admin' })
+  const byProject = await recall.execute({ query: 'youting' })
   assert.ok(byProject.items.length >= 1, '按项目名应该能召回')
 })
