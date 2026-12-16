@@ -1,0 +1,30 @@
+{
+  "note": "召回基准查询集：query → 期望命中的 corpus id。正例与干扰项同库共存，用来卡「宁可少给，不给错的」。",
+  "queries": [
+    { "id": "q01", "query": "网关 429 限流", "expect": ["c01"], "distract": ["c02", "c03"] },
+    { "id": "q02", "query": "插件为什么不在 profile 里生效", "expect": ["c04"], "distract": ["c05"] },
+    { "id": "q03", "query": "停车场平台 技术选型", "expect": ["c06"], "distract": ["c07"] },
+    { "id": "q04", "query": "youting 主管理员字段 权限", "expect": ["c08"], "distract": ["c09"] },
+    { "id": "q05", "query": "opencode2dsh 安装", "expect": ["c10"], "distract": ["c11"] },
+    { "id": "q06", "query": "QQ 机器人 网关 建议 换成哪个", "expect": ["c12"], "distract": ["c13", "c29"] },
+    { "id": "q07", "query": "月租车 涨价 影响", "expect": ["c14"], "distract": ["c15"] },
+    { "id": "q08", "query": "星图 布局 太慢", "expect": ["c16"], "distract": ["c17"] },
+    { "id": "q09", "query": "微信推文 排版 剧照", "expect": ["c18"], "distract": ["c19"] },
+    { "id": "q10", "query": "永远不要 假装删除", "expect": ["c20"], "distract": ["c21"] },
+    { "id": "q11", "query": "NAS 备份 方案", "expect": ["c22"], "distract": ["c23"] },
+    { "id": "q12", "query": "构建失败 内存溢出", "expect": ["c24"], "distract": ["c25"] },
+    { "id": "q13", "query": "用户偏好 回答用中文", "expect": ["c26"], "distract": ["c27"] },
+    { "id": "q14", "query": "钉钉 消息 监听", "expect": ["c28"], "distract": ["c29"] },
+    { "id": "q15", "query": "股票 中国西电 主线", "expect": ["c30"], "distract": ["c31"] },
+    { "id": "q16", "query": "口令 泄露 换密码", "expect": ["c32"], "distract": ["c33"] },
+    { "id": "q17", "query": "元件库 封装 命名规范", "expect": ["c34"], "distract": ["c35"] },
+    { "id": "q18", "query": "亲子 绘本 推荐", "expect": ["c36"], "distract": ["c37"] },
+    { "id": "q19", "query": "WAL 文件 清理 占用", "expect": ["c38"], "distract": ["c39"] },
+    { "id": "q20", "query": "弱匹配 门槛 不进榜", "expect": ["c40"], "distract": ["c41"] },
+    { "id": "q21", "query": "flase 拼写 错误 字段名", "expect": ["c42"], "distract": ["c43"], "fuzzy": true },
+    { "id": "q22", "query": "failure of npm install", "expect": ["c44"], "distract": ["c45"], "fuzzy": true },
+    { "id": "q23", "query": "panel 页面 打不开", "expect": ["c46"], "distract": ["c47"] },
+    { "id": "q24", "query": "车场 收入 下降 原因", "expect": ["c48"], "distract": ["c49"] },
+    { "id": "q25", "query": "小说 关门山 第十一卷", "expect": ["c50"], "distract": ["c51"] }
+  ]
+}

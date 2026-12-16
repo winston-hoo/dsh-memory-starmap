@@ -98,7 +98,7 @@ test('一条强匹配都没有时宽松兜底，但只兜真正沾边的', async
   assert.match(empty.text, /没有/)
 })
 
-test('休眠的条目强命中时被召回并唤醒', async () => {
+test('休眠的低价值条目不自动召回，人工唤醒后恢复可召回', async () => {
   const store = openStore(CWD)
   store.replaceAll([])
   const slept = seed(store, '出站节流器把请求扣住 470 秒，所以免费网关返回 429', { dormantDays: 20 })
@@ -106,10 +106,15 @@ test('休眠的条目强命中时被召回并唤醒', async () => {
 
   const tools = makeTools()
   registerTools(tools, { getStore: () => store, getCwd: () => CWD, cfg: { defaultSecrecy: 1 } })
-  const hit = await tools.registry.get('memory_recall').execute({ query: '出站节流器 429' })
-  assert.ok(hit.items.some((x) => x.id === slept.id), '强命中的休眠条目应该被捞回来')
-  assert.equal(store.get(slept.id).dormantAt, undefined, '召回即唤醒')
-  assert.ok(store.get(slept.id).hits >= 1, '命中计数要加')
+  const recall = tools.registry.get('memory_recall')
+  const hit = await recall.execute({ query: '出站节流器 429' })
+  assert.ok(!hit.items.some((x) => x.id === slept.id), '已休眠的低价值条目不再自动占召回预算')
+  assert.ok(store.get(slept.id).dormantAt > 0, '只读召回不会唤醒')
+  assert.equal(store.get(slept.id).hits || 0, 0, '召回不计使用')
+  await tools.registry.get('memory_forget').execute({ id: slept.id, restore: true })
+  const again = await recall.execute({ query: '出站节流器 429' })
+  assert.ok(again.items.some((x) => x.id === slept.id), '唤醒后恢复可召回')
+  assert.equal(store.get(slept.id).hits || 0, 0, '唤醒本身也不虚增使用')
 })
 
 test('按锚点里的项目名能召回', async () => {

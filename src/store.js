@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { brightness } from './graph.js'
 import { stateOf } from './item.js'
+import { InvertedIndex } from './index-db.js'
 
 const ROOT = join(homedir(), '.dsh', 'plugins-data', 'memory-starmap')
 const SCHEMA = 2
@@ -48,6 +49,10 @@ export class MemoryStore {
     this.slug = slug
     this.cwd = cwd
     this.#migrate()
+    // 检索索引跟着库走：所有写入都收口在下面几个方法里，索引和 items 同生共死。
+    // 之前索引由调用方（tools/autocapture/面板路由）各自维护，漏一处就静默失效。
+    this.index = new InvertedIndex(db)
+    this.index.migrate()
   }
 
   #migrate() {
@@ -153,6 +158,7 @@ export class MemoryStore {
     this.db.exec('BEGIN IMMEDIATE')
     try {
       this.db.exec('DELETE FROM items')
+      this.db.exec('DELETE FROM item_fields')
       const ins = this.db.prepare('INSERT INTO items (id, json) VALUES (?, ?)')
       for (const item of list) ins.run(item.id, JSON.stringify(item))
       this.db.exec('COMMIT')
@@ -161,18 +167,28 @@ export class MemoryStore {
       throw error
     }
     this.reindexFields(list)
+    this.index.rebuild(list)
     return list.length
   }
 
   save(item) {
     if (!item || typeof item.id !== 'string' || !item.id) throw new Error('记忆缺少 id')
-    this.db.prepare('INSERT INTO items (id, json) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json')
-      .run(item.id, JSON.stringify(item))
-    this.db.prepare(`INSERT INTO item_fields (id, at, last_hit, tier, secrecy, region, context, state, hash, text)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET at=excluded.at, last_hit=excluded.last_hit, tier=excluded.tier, secrecy=excluded.secrecy,
-        region=excluded.region, context=excluded.context, state=excluded.state, hash=excluded.hash, text=excluded.text`)
-      .run(...fieldsOf(item))
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db.prepare('INSERT INTO items (id, json) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json')
+        .run(item.id, JSON.stringify(item))
+      this.db.prepare(`INSERT INTO item_fields (id, at, last_hit, tier, secrecy, region, context, state, hash, text)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET at=excluded.at, last_hit=excluded.last_hit, tier=excluded.tier, secrecy=excluded.secrecy,
+          region=excluded.region, context=excluded.context, state=excluded.state, hash=excluded.hash, text=excluded.text`)
+        .run(...fieldsOf(item))
+      this.index.upsert(item)
+      this.db.exec('COMMIT')
+    } catch (error) {
+      try { this.db.exec('ROLLBACK') } catch {}
+      this.index.invalidate()
+      throw error
+    }
     return item
   }
 
@@ -182,12 +198,15 @@ export class MemoryStore {
     try {
       const ins = this.db.prepare('INSERT INTO items (id, json) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json')
       for (const item of items) if (item?.id) ins.run(item.id, JSON.stringify(item))
+      const list = items.filter((item) => item?.id)
+      this.reindexFields(list)
+      for (const item of list) this.index.upsert(item)
       this.db.exec('COMMIT')
     } catch (error) {
-      this.db.exec('ROLLBACK')
+      try { this.db.exec('ROLLBACK') } catch {}
+      this.index.invalidate()
       throw error
     }
-    this.reindexFields(items)
     return items.length
   }
 
@@ -197,10 +216,12 @@ export class MemoryStore {
     try {
       this.db.prepare('DELETE FROM item_fields WHERE id = ?').run(key)
       const changes = this.db.prepare('DELETE FROM items WHERE id = ?').run(key).changes
+      this.index.remove(key)
       this.db.exec('COMMIT')
       return changes > 0
     } catch (error) {
-      this.db.exec('ROLLBACK')
+      try { this.db.exec('ROLLBACK') } catch {}
+      this.index.invalidate()
       throw error
     }
   }
@@ -315,7 +336,7 @@ export class MemoryStore {
 
   setLayout(layout) {
     const slim = layout && typeof layout === 'object'
-      ? { version: layout.version, radius: layout.radius, groups: layout.groups, clusters: layout.clusters, childOf: layout.childOf, at: Date.now() }
+      ? { version: layout.version, radius: layout.radius, groups: layout.groups, clusters: layout.clusters, childOf: layout.childOf, memberships: layout.memberships || {}, at: Date.now() }
       : null
     return this.setJson('layout', slim)
   }

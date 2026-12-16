@@ -41,5 +41,5 @@ test('只注册四件套：memory + 三个兼容壳', () => {
 
 test('action 枚举覆盖全部能力，不多不少', () => {
   const en = defs().memory.parameters.properties.action.enum
-  assert.deepEqual(en.sort(), ['forget', 'get', 'recall', 'recover', 'stats', 'write'].sort())
+  assert.deepEqual(en.sort(), ['forget', 'get', 'inbox', 'recall', 'recover', 'resolve', 'stats', 'used', 'write'].sort())
 })

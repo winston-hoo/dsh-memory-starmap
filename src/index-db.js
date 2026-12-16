@@ -47,7 +47,15 @@ export class InvertedIndex {
       CREATE TABLE IF NOT EXISTS idx_meta (key TEXT PRIMARY KEY, json TEXT NOT NULL);
     `)
     const rebuilt = this.db.prepare('SELECT json FROM idx_meta WHERE key = ?').get('built')
-    if (rebuilt) return false
+    if (rebuilt) {
+      // 老库可能只有一半索引（或上次写到一半崩了）：条数对不上就全量重建。
+      try {
+        const meta = JSON.parse(rebuilt.json)
+        const itemCount = this.db.prepare('SELECT COUNT(*) n FROM items').get().n
+        const indexed = this.db.prepare('SELECT COUNT(DISTINCT item_id) n FROM idx_terms').get().n
+        if (Number(meta.count) === itemCount && indexed === itemCount) return false
+      } catch { /* 元数据损坏，按未建处理 */ }
+    }
     this.rebuild()
     return true
   }
@@ -76,17 +84,27 @@ export class InvertedIndex {
 
   /** 有增删改时调用；条目 id 变了也走这里。 */
   upsert(item) {
-    // 注意：只写库、把内存态置为「待重载」。
-    // 早期版本在这里顺手 #forget，结果 upsert 时 postings 恰好已被 load 成空 map，
-    // 导致「写完就查不到」——那正是索引静默失效的经典坑，别把失效逻辑和写入混在一起。
-    this.db.prepare('DELETE FROM idx_terms WHERE item_id = ?').run(String(item.id))
+    const id = String(item.id)
+    const terms = indexTerms(item)
+    this.db.prepare('DELETE FROM idx_terms WHERE item_id = ?').run(id)
     const ins = this.db.prepare('INSERT INTO idx_terms (term, item_id, tf) VALUES (?, ?, ?) ON CONFLICT(term, item_id) DO UPDATE SET tf = excluded.tf')
-    for (const [term, tf] of indexTerms(item)) ins.run(term, item.id, tf)
-    this.postings = null
+    for (const [term, tf] of terms) ins.run(term, id, tf)
+    // 内存态已加载时做等价的增量替换，避免每次写入都整表重载；
+    // 未加载就保持 null，下次查询时从已提交的 idx_terms 重建。
+    if (this.postings) {
+      this.#forget(id)
+      this.#remember(id, terms)
+    }
   }
 
   remove(id) {
-    this.db.prepare('DELETE FROM idx_terms WHERE item_id = ?').run(String(id))
+    const key = String(id)
+    this.db.prepare('DELETE FROM idx_terms WHERE item_id = ?').run(key)
+    if (this.postings) this.#forget(key)
+  }
+
+  /** 事务回滚或外部改动后，丢弃内存态，下次查询重新从库里加载。 */
+  invalidate() {
     this.postings = null
   }
 
@@ -107,15 +125,33 @@ export class InvertedIndex {
   #forget(id) {
     if (!this.postings) return
     const len = this.lengths.get(id) || 0
-    if (this.lengths.delete(id)) this.n = Math.max(0, this.n - 1)
+    const oldN = this.n
+    if (this.lengths.delete(id)) this.n = Math.max(0, oldN - 1)
     for (const [term, list] of this.postings) {
       if (list.delete(id)) {
         const df = (this.df.get(term) || 1) - 1
         if (df <= 0) { this.postings.delete(term); this.df.delete(term) } else this.df.set(term, df)
       }
     }
-    // avgdl 只按剩余文档数重算，避免越写越偏
-    this.avgdl = this.n > 0 ? Math.max(1, (this.avgdl * this.n - len) / this.n) : 1
+    // 旧均值对应 oldN 篇文档；先减掉这篇的总长度，再除以剩余篇数。
+    this.avgdl = this.n > 0 ? Math.max(1, (this.avgdl * oldN - len) / this.n) : 1
+  }
+
+  /** 与 #forget 对称：把一篇刚写入的文档并入已加载的内存索引。 */
+  #remember(id, terms) {
+    if (!this.postings) return
+    let added = 0
+    for (const [term, tf] of terms) {
+      let list = this.postings.get(term)
+      if (!list) { list = new Map(); this.postings.set(term, list) }
+      if (!list.has(id)) this.df.set(term, (this.df.get(term) || 0) + 1)
+      list.set(id, tf)
+      this.lengths.set(id, (this.lengths.get(id) || 0) + tf)
+      added += tf
+    }
+    const oldN = this.n
+    this.avgdl = (this.avgdl * oldN + added) / (oldN + 1)
+    this.n = oldN + 1
   }
 
   /** 惰性加载到内存：200 条库约 3ms，3000 条也能压到 30ms 内。 */

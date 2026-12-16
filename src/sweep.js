@@ -26,8 +26,8 @@ export function createSweeper({ getStore, cfg, log = () => {} }) {
       for (const it of store.all()) {
         if (it.archivedAt) continue
         result.scanned += 1
-        // 永久档钉住，整理任务不碰
-        if (Number(it.tier) === 0) continue
+        // 置顶/永久档/高重要度都属于「在用」，整理任务不碰。
+        if (it.pinned || Number(it.tier) === 0 || Number(it.importance) >= 0.8) continue
 
         // 归档：休眠或「当时」满 archiveDays
         if ((it.dormantAt && now - it.dormantAt > archiveMs) || (it.invalidAt && now - it.invalidAt > archiveMs)) {
@@ -40,14 +40,14 @@ export function createSweeper({ getStore, cfg, log = () => {} }) {
         }
 
         // 休眠：没被用过够久，且亮度已经很低
-        if (!it.dormantAt) {
-          const idle = now - (it.lastHit || it.at || now)
+        if (!it.dormantAt && !it.invalidAt && !it.supersededBy) {
+          const idle = now - (it.lastUsedAt || it.lastHit || it.at || now)
           if (idle > dormantMs) {
             const b = brightness({ S: it.S, lastHit: it.lastHit }, it, now)
-            if (b < 0.2) {
+            if (b < 0.15) {
               const next = { ...it, dormantAt: now }
               store.save(next)
-              store.audit('sweep-sleep', { id: it.id, idleDays: Math.round(idle / DAY), brightness: Number(b.toFixed(3)) })
+              store.audit('sweep-sleep', { id: it.id, idleDays: Math.round(idle / DAY), brightness: Number(b.toFixed(3)), why: '从未真实使用且亮度极低、重要度不高' })
               result.slept += 1
               changed = true
             }

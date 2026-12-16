@@ -1,9 +1,9 @@
 // 插件入口（Node 端）：本地 API + 记忆库 + 星图组装。
 // 浏览器端只读这里的数据，不做计算。
 import { openStore } from './store.js'
-import { classify } from './classify.js'
+import { classify, scopeOf } from './classify.js'
 import { makeItem, restamp, revise, hashOf } from './item.js'
-import { scanSessions, contextOf } from './extract.js'
+import { contextOf } from './extract.js'
 import { buildEdges, layoutGraph3d, brightness, regionOf, initialStability, toStarTier } from './graph.js'
 import { registerTools, SYSTEM_PROMPT } from './tools.js'
 import { mergeInto } from './dedup.js'
@@ -11,6 +11,11 @@ import { loadRuntimeConfig, saveRuntimeConfig, CONFIG_FILE } from './config.js'
 import { createAutoCapture } from './autocapture.js'
 import { createSweeper } from './sweep.js'
 import { packRecovery, packetView } from './recovery.js'
+import { listCandidates, reviewCandidate, inboxCount } from './inbox.js'
+import { recordUsage } from './usage.js'
+import { redact } from './redact.js'
+import { createLlmExtractor } from './llm.js'
+import { createDistiller } from './distill.js'
 
 export const name = 'memory-starmap'
 export const inject = ['webServer']
@@ -141,30 +146,37 @@ function buildGraph(store, now = Date.now()) {
       about: it.about || '',
       aboutName: it.aboutName || '',
       tags: it.tags || [],
+      topics: it.topics || [],
+      scope: it.scope || null,
+      pinned: Boolean(it.pin || it.pinned),
+      confidence: Number.isFinite(Number(it.confidence)) ? Number(it.confidence) : 1,
+      evidence: Array.isArray(it.evidence) ? it.evidence.map((e) => ({ kind: e.kind, at: e.at || 0, sessionId: e.sessionId || '', turnSeq: e.turnSeq ?? null, excerpt: redact(e.excerpt || '') })) : [],
       tier: it.tier,
       importance: Number(it.importance) || 0.5,
       at: it.at,
       lastHit: it.lastHit,
       S: it.S,
       source: it.source,
-      region: it.archivedAt ? 'archived' : it.invalidAt ? 'outdated' : regionOf(it),
+      region: it.archivedAt ? 'archived' : it.invalidAt ? 'outdated' : it.supersededBy ? 'outdated' : regionOf(it),
       hits: Number(it.hits) || 0,
       child: childOf[it.id] || '',
       archivedAt: it.archivedAt || 0,
       invalidAt: it.invalidAt || 0,
       dormantAt: it.dormantAt || 0,
+      supersededBy: it.supersededBy || '',
       secrecy: Number(it.secrecy) || 0,
       cwd: it.cwd || '',
       sessionId: it.sessionId || '',
       brightness: brightness({ S: it.S, lastHit: it.lastHit }, it, now),
       x: p.x, y: p.y, z: p.z,
       cluster: clusters[it.id] || '',
+      memberships: (out.memberships || {})[it.id] || [],
     }
   })
 
   const stats = {
     total: stars.length,
-    live: stars.filter((s) => !s.archivedAt && !s.invalidAt).length,
+    live: stars.filter((s) => !s.archivedAt && !s.invalidAt && !s.supersededBy && !s.dormantAt).length,
     archived: stars.filter((s) => s.archivedAt).length,
     bright: stars.filter((s) => (s.brightness || 0) >= 0.7).length,
     dim: stars.filter((s) => (s.brightness || 0) < 0.35).length,
@@ -178,8 +190,9 @@ function buildGraph(store, now = Date.now()) {
     at: now,
     stars,
     edges,
-    layout: { version: out.version, radius: out.radius, groups: out.groups || [], clusters },
+    layout: { version: out.version, radius: out.radius, groups: out.groups || [], clusters, memberships: out.memberships || {} },
     stats,
+    inboxCount: inboxCount(store),
     library: store.stats(now),
   }
 }
@@ -214,12 +227,23 @@ function addItem(store, text, extra = {}, cfg = {}) {
 export function apply(ctx, config = {}) {
   const cfg = {
     autoCapture: false,
-    backfillLimit: 200,
+    backfillLimit: 0,
     defaultSecrecy: 1,
     cloudExtract: false,
     sweepEnabled: true,
     dormantDays: 60,
     archiveDays: 180,
+    // LLM 语义抽取：默认跟随 DSH 当前会话模型，以下均为可调项。
+    llmProvider: '',
+    llmModel: '',
+    llmAcceptThreshold: 0.4,
+    llmConcurrency: 2,
+    llmChunkChars: 16000,
+    llmMessageChars: 5000,
+    llmMaxTokens: 8000,
+    llmTimeoutMs: 120000,
+    llmMaxRetries: 2,
+    llmPreviewChunks: 1,
     ...(config || {}),
     ...loadRuntimeConfig(),
   }
@@ -229,12 +253,15 @@ export function apply(ctx, config = {}) {
     return store
   }
 
-  // M1.2 自动抽取：轮次结束把这一轮的候选句判级入库
+  const log = (message, detail) => { try { console.warn('[memory-starmap]', message, detail ?? '') } catch {} }
+  // 语义抽取器只做一件事：把对话交给当前配置的 LLM，返回结构化候选。
+  const extractor = createLlmExtractor({ ctx, getConfig: () => cfg, log })
+  const distiller = createDistiller({ ctx, getStore, getConfig: () => cfg, extractor, log })
+
+  // M1.2 实时语义抽取：轮次结束后异步归纳这一轮值得长期记住的事实
   const autoCapture = createAutoCapture({
-    ctx,
-    getStore,
-    cfg,
-    log: (message) => { try { console.warn('[memory-starmap]', message) } catch {} },
+    ctx, getStore, cfg, extractor, log,
+    onCaptured: () => { try { getStore().setJson('layout', null) } catch {} },
   })
 
   // M8 自动整理：每 6 小时跑一次三级迁移（休眠 / 归档），永不删除
@@ -243,9 +270,12 @@ export function apply(ctx, config = {}) {
     : createSweeper({
       getStore,
       cfg,
-      log: (message) => { try { console.warn('[memory-starmap]', message) } catch {} },
+      log: (message) => log(message),
     })
-  ctx.effect(() => () => { try { sweeper.dispose() } catch {} }, 'memory-starmap: sweep timer')
+  ctx.effect(() => () => {
+    try { distiller.cancel() } catch {}
+    try { sweeper.dispose() } catch {}
+  }, 'memory-starmap: timers')
 
   ctx.effect(() => () => {
     try { store?.close() } catch {}
@@ -262,6 +292,8 @@ export function apply(ctx, config = {}) {
       getStore,
       getCwd: () => resolveCwd(ctx),
       cfg,
+      // 索引由 store 全权维护；这里只把它交给检索入口，保证运行时真的走 BM25。
+      getIndex: () => getStore().index,
     }), 'memory-starmap: tools')
   }
 
@@ -300,6 +332,9 @@ export function apply(ctx, config = {}) {
       })(),
       prompt: Boolean(promptSvc),
       auto: autoCapture.stats(),
+      llm: extractor.describe(),
+      scan: distiller.status(),
+      inbox: inboxCount(s),
       sweep: sweeper.stats(),
       configFile: CONFIG_FILE,
       version: 1,
@@ -318,6 +353,18 @@ export function apply(ctx, config = {}) {
     if (typeof body.sweepEnabled === 'boolean') patch.sweepEnabled = body.sweepEnabled
     if (Number.isFinite(Number(body.dormantDays))) patch.dormantDays = Math.max(3, Math.min(365, Number(body.dormantDays)))
     if (Number.isFinite(Number(body.archiveDays))) patch.archiveDays = Math.max(7, Math.min(730, Number(body.archiveDays)))
+    if (Number.isFinite(Number(body.autoAcceptThreshold))) patch.autoAcceptThreshold = Math.max(0.5, Math.min(1, Number(body.autoAcceptThreshold)))
+    // 旧阈值仅保留兼容读取；语义抽取用 llmAcceptThreshold。
+    if (typeof body.llmProvider === 'string') patch.llmProvider = body.llmProvider.trim().slice(0, 100)
+    if (typeof body.llmModel === 'string') patch.llmModel = body.llmModel.trim().slice(0, 160)
+    if (Number.isFinite(Number(body.llmAcceptThreshold))) patch.llmAcceptThreshold = Math.max(0, Math.min(1, Number(body.llmAcceptThreshold)))
+    if (Number.isFinite(Number(body.llmConcurrency))) patch.llmConcurrency = Math.max(1, Math.min(6, Math.floor(Number(body.llmConcurrency))))
+    if (Number.isFinite(Number(body.llmChunkChars))) patch.llmChunkChars = Math.max(2000, Math.min(40000, Math.floor(Number(body.llmChunkChars))))
+    if (Number.isFinite(Number(body.llmMessageChars))) patch.llmMessageChars = Math.max(500, Math.min(10000, Math.floor(Number(body.llmMessageChars))))
+    if (Number.isFinite(Number(body.llmMaxTokens))) patch.llmMaxTokens = Math.max(512, Math.min(32000, Math.floor(Number(body.llmMaxTokens))))
+    if (Number.isFinite(Number(body.llmTimeoutMs))) patch.llmTimeoutMs = Math.max(5000, Math.min(600000, Math.floor(Number(body.llmTimeoutMs))))
+    if (Number.isFinite(Number(body.llmMaxRetries))) patch.llmMaxRetries = Math.max(0, Math.min(5, Math.floor(Number(body.llmMaxRetries))))
+    if (Number.isFinite(Number(body.llmPreviewChunks))) patch.llmPreviewChunks = Math.max(1, Math.min(20, Math.floor(Number(body.llmPreviewChunks))))
     if (!Object.keys(patch).length) return { ok: false, message: '没有要改的配置' }
     const next = saveRuntimeConfig(patch)
     Object.assign(cfg, next)
@@ -332,6 +379,17 @@ export function apply(ctx, config = {}) {
         sweepEnabled: cfg.sweepEnabled,
         dormantDays: cfg.dormantDays,
         archiveDays: cfg.archiveDays,
+        autoAcceptThreshold: cfg.autoAcceptThreshold,
+        llmProvider: cfg.llmProvider,
+        llmModel: cfg.llmModel,
+        llmAcceptThreshold: cfg.llmAcceptThreshold,
+        llmConcurrency: cfg.llmConcurrency,
+        llmChunkChars: cfg.llmChunkChars,
+        llmMessageChars: cfg.llmMessageChars,
+        llmMaxTokens: cfg.llmMaxTokens,
+        llmTimeoutMs: cfg.llmTimeoutMs,
+        llmMaxRetries: cfg.llmMaxRetries,
+        llmPreviewChunks: cfg.llmPreviewChunks,
       },
       file: CONFIG_FILE,
     }
@@ -443,7 +501,20 @@ export function apply(ctx, config = {}) {
     for (const key of ['text', 'region', 'tier', 'secrecy', 'importance']) {
       if (patch[key] !== undefined) revise(next, key, key === 'text' ? String(patch[key]).trim() : Number(patch[key]), 'user')
     }
-    if (patch.tags !== undefined) revise(next, 'tags', Array.isArray(patch.tags) ? patch.tags : String(patch.tags).split(/[,，\s]+/).filter(Boolean), 'user')
+    if (patch.tags !== undefined || patch.topics !== undefined) {
+      const raw = patch.topics !== undefined ? patch.topics : patch.tags
+      const tags = (Array.isArray(raw) ? raw : String(raw).split(/[,，\s]+/)).map((t) => String(t).trim()).filter(Boolean).slice(0, 8)
+      revise(next, 'tags', tags, 'user')
+      next.topics = tags
+    }
+    if (patch.pinned !== undefined || patch.pin !== undefined) next.pinned = Boolean(patch.pinned ?? patch.pin)
+    if (patch.scope !== undefined) {
+      const raw = String(patch.scope || '')
+      if (raw === 'global') next.scope = { kind: 'global', id: 'global', label: '通用' }
+      else if (raw === 'project' || raw === 'current' || raw === '') next.scope = scopeOf(current.cwd || resolveCwd(ctx))
+      else next.scope = { ...(current.scope || {}), kind: 'project', id: raw, label: raw === current.scope?.id ? current.scope.label : raw, cwd: current.scope?.cwd || current.cwd || '' }
+    }
+    if (patch.importance !== undefined) next.pinned = Boolean(next.pinned)
     restamp(next, 'user')
     s.save(next)
     s.audit('library-update', { id: next.id, fields: Object.keys(patch) })
@@ -459,64 +530,92 @@ export function apply(ctx, config = {}) {
     if (body.action === 'wake') { delete next.dormantAt; delete next.archivedAt }
     else if (body.action === 'sleep') next.dormantAt = Date.now()
     else if (body.action === 'archive') next.archivedAt = Date.now()
+    else if (body.action === 'pin') next.pinned = true
+    else if (body.action === 'unpin') next.pinned = false
+    else if (body.action === 'outdated') { next.invalidAt = Date.now(); next.invalidReason = String(body.reason || '用户标记为已过时').slice(0, 200) }
+    else if (body.action === 'rollback') { delete next.invalidAt; delete next.invalidReason; delete next.supersededBy; delete next.archivedAt; delete next.dormantAt }
+    else if (body.action === 'superseded') { next.supersededBy = String(body.by || 'user'); delete next.invalidAt }
     else return { ok: false, message: '未知操作' }
     s.save(next)
     s.audit('state', { id: next.id, action: body.action })
     return { ok: true, message: '已更新状态', item: next }
   })
 
-  route('/scan', async (req) => {
+  // 收件箱：自动捕获只进候选，人工确认后才是星图正式条目。
+  route('/inbox', async (req) => {
+    const q = queryOf(req)
+    const s = getStore()
+    const status = q.get('status') || 'pending'
+    const list = listCandidates(s, status).slice().reverse().map((c) => ({ ...c, item: { ...c.item, text: visibleText(c.item), excerpt: redact(c.item?.text || '').slice(0, 160) } }))
+    return { ok: true, status, count: list.length, list }
+  })
+
+  route('/inbox/review', async (req) => {
     const body = await readBody(req)
     const s = getStore()
-    const cwd = resolveCwd(ctx)
-    const limit = Math.max(1, Math.min(200, Number(body.limit) || cfg.backfillLimit))
-    const scope = body.scope === 'current' ? 'current' : 'all'
+    const patch = {}
+    if (body.text !== undefined) patch.item = { ...(patch.item || {}), text: String(body.text).trim() }
+    if (body.region !== undefined) patch.item = { ...(patch.item || {}), region: body.region }
+    if (body.topics !== undefined) patch.item = { ...(patch.item || {}), topics: Array.isArray(body.topics) ? body.topics : String(body.topics).split(/[,，\s]+/).filter(Boolean) }
+    if (body.tags !== undefined) patch.item = { ...(patch.item || {}), topics: Array.isArray(body.tags) ? body.tags : String(body.tags).split(/[,，\s]+/).filter(Boolean) }
+    if (body.importance !== undefined) patch.item = { ...(patch.item || {}), importance: Number(body.importance) }
+    const result = reviewCandidate(s, body.id, body.action || 'accept', { reason: body.reason || '', ...patch })
+    return { ...result, message: result.ok ? (body.action === 'reject' ? '已驳回，不会进入星图' : '已接收进星图') : result.message }
+  })
+
+  // 使用计数只能由显式采用触发，读取/浏览/恢复包都不改 hits。
+  route('/usage', async (req) => {
+    const body = await readBody(req)
+    const updated = recordUsage(getStore(), body.ids || [body.id], { kind: body.kind || 'used', query: body.query || '', source: body.source || 'panel' })
+    return { ok: true, updated, message: updated.length ? `已标记采用 ${updated.length} 条` : '没有可标记的条目' }
+  })
+
+  // 合并重复：保留两条原文和修订历史，被合并条目标为 superseded，指向主条目；不物理删除。
+  route('/library/merge', async (req) => {
+    const body = await readBody(req)
+    const s = getStore()
+    const source = s.get(body.sourceId)
+    const target = s.get(body.targetId)
+    if (!source || !target || source.id === target.id) return { ok: false, message: '请选择两条不同的有效记忆' }
+    if (target.supersededBy || target.archivedAt || source.archivedAt) return { ok: false, message: '目标需为当前有效条目' }
+    const next = { ...target }
+    const extra = String(source.text || '').trim()
+    if (extra && !String(next.text || '').includes(extra)) revise(next, 'text', `${next.text}；补充：${extra}`.slice(0, 400), 'user')
+    next.tags = [...new Set([...(next.tags || []), ...(source.topics || source.tags || [])])].slice(0, 8)
+    next.topics = next.tags
+    next.evidence = [...(next.evidence || []), ...(source.evidence || []), { kind: 'merge', at: Date.now(), from: source.id, excerpt: redact(source.text).slice(0, 160) }].slice(-30)
+    restamp(next, 'user')
+    s.save(next)
+    const old = { ...source, supersededBy: next.id, mergedInto: next.id, state: 'superseded' }
+    s.save(old)
+    s.audit('merge', { sourceId: source.id, targetId: next.id })
+    return { ok: true, message: '已合并（原条目留档，可回滚）', source: old, target: next }
+  })
+
+  route('/scan', async (req) => {
+    const body = await readBody(req)
+    const rawLimit = body.limit ?? cfg.backfillLimit
+    const limit = Math.max(0, Math.min(1000, Number(rawLimit) || 0))
     const preview = body.preview === true
-    const result = await scanSessions(ctx, {
-      cwd,
-      limit,
-      sessionId: body.sessionId || '',
-      scope,
-      includeAssistant: body.includeAssistant !== false,
-      preferService: body.source === 'service',
-    })
-    const byCwd = Object.entries(result.byCwd || {})
-      .map(([dir, v]) => ({ dir, sessions: v.sessions, candidates: v.candidates }))
-      .sort((a, b) => b.sessions - a.sessions)
     if (preview) {
+      const r = await distiller.start({
+        dryRun: true, limit, force: body.force === true,
+        previewChunks: Number(body.previewChunks) || Number(cfg.llmPreviewChunks) || 1,
+      })
+      const details = r.sample || []
       return {
-        ok: true,
-        message: `预览：${result.sessions} 个会话里挑出 ${result.candidates} 句`,
-        sessions: result.sessions,
-        candidates: result.candidates,
-        scope,
-        source: result.source,
-        byCwd,
-        sample: result.items.slice(0, 12).map((it) => it.text),
+        ok: r.ok === true, message: r.message,
+        sessions: r.job?.doneSessions || 0, candidates: details.length,
+        jobs: r.job?.totalChunks || 0, sample: details.map((it) => redact(it.text)), details,
+        job: r.job || null,
       }
     }
-    let added = 0
-    let merged = 0
-    for (const item of result.items) {
-      const dedup = mergeInto(s, item)
-      if (dedup.merged) { merged += 1; continue }
-      s.save(item)
-      added += 1
-    }
-    s.audit('scan', { sessions: result.sessions, candidates: result.candidates, added, merged, limit, source: result.source, scope })
-    return {
-      ok: true,
-      message: `扫了 ${result.sessions} 个会话，收下 ${added} 条，合并 ${merged} 条`,
-      sessions: result.sessions,
-      candidates: result.candidates,
-      added,
-      merged,
-      scope,
-      source: result.source,
-      byCwd,
-      sample: result.items.slice(0, 8).map((it) => it.text),
-    }
+    const r = await distiller.start({ limit, force: body.force === true })
+    return r
   })
+
+  route('/scan/status', async () => ({ ok: true, job: distiller.status(), llm: extractor.describe() }))
+  route('/scan/cancel', async () => distiller.cancel())
 
   route('/export', async (req) => {
     const q = queryOf(req)

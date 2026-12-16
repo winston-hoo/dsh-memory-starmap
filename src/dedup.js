@@ -6,6 +6,7 @@
 // 合并时给旧条目记 supersedes，让「后来者覆盖前者」这件事留下痕迹。
 import { nearDuplicate } from './extract.js'
 import { restamp } from './item.js'
+import { TIERS } from './classify.js'
 
 const GRAM = (s) => {
   const t = String(s || '').replace(/[^\p{L}\p{N}]+/gu, '')
@@ -33,9 +34,18 @@ export function rewriteOf(a, b) {
   if (!A || !B) return false
   // 数字按整段比：命中的数字本身算一个「词」，否则数字噪声会把覆盖率拉低
   const numsA = (String(a).match(/\d+(\.\d+)?/g) || [])
-  const numsB = new Set(String(b).match(/\d+(\.\d+)?/g) || [])
-  const numShared = numsA.filter((n) => numsB.has(n)).length
-  const numCover = numsA.length ? numShared / numsA.length : 1
+  const countB = new Map()
+  for (const n of String(b).match(/\d+(\.\d+)?/g) || []) countB.set(n, (countB.get(n) || 0) + 1)
+  // 数字是硬事实：旧句里的每个数字（含出现次数）都必须在新句里对得上；
+  // 新句可以补充旧句没说的新数据（如多报一个续费率），但不能改数、少数（8.0 ≠ 5.7）。
+  for (const n of numsA) {
+    const left = countB.get(n) || 0
+    if (!left) return false
+    countB.set(n, left - 1)
+  }
+  // 否定极性相反的两句（“吃香菜 / 不吃香菜”）不是改写，哪怕字面重合很高。
+  const negated = (s) => /(?:不|没|未|别|勿|非|无|禁|莫|拒绝|避免|禁止|停止)/.test(String(s || ''))
+  if (negated(a) !== negated(b)) return false
 
   const ga = GRAM(A)
   const gb = GRAM(B)
@@ -48,8 +58,6 @@ export function rewriteOf(a, b) {
   // 换成截断坐标轴：两句毫无共同词时 cover=0、ratio=1 也不该算改写
   if (cover < 0.5) return false
   if (ratio < 0.45) return false
-  // 数字对得上（27 辆、380 元）就基本是同一件事，长度差可以更宽
-  if (numCover >= 0.8 && numsA.length >= 1 && cover >= 0.5) return true
   return cover >= 0.68 && ratio >= 0.55
 }
 
@@ -57,7 +65,7 @@ export function rewriteOf(a, b) {
  * 把新条目并进已存在的条目。
  * @returns {{ merged: boolean, item: object|null, reason?: string }}
  */
-export function mergeInto(store, item, { now = Date.now() } = {}) {
+export function mergeInto(store, item, { now = Date.now(), touch = true, by = 'rule', allowRewrite = true } = {}) {
   const all = store.all()
   for (const old of all) {
     if (old.archivedAt) continue
@@ -67,24 +75,33 @@ export function mergeInto(store, item, { now = Date.now() } = {}) {
     const rewritten = sameCtx && rewriteOf(old.text, item.text)
     if (!exact && !rewritten) continue
 
-    const stronger = [old.tier, item.tier].includes(0) ? 0 : Math.max(old.tier, item.tier)
+    // TIERS 的 id 不是强弱顺序（永久=0、重要=3、一般=2…），按声明顺序比较。
+    const rank = (t) => { const i = TIERS.findIndex((x) => x.id === t); return i < 0 ? TIERS.length : i }
+    const stronger = rank(item.tier) < rank(old.tier) ? item.tier : old.tier
+    // 抽取时撞到旧记忆只是「再次被提到」，不是一次召回使用。
+    // 自动整理/LLM 补扫传 touch:false，避免入库即虚增 lastHit/hits，把从未用过的记忆喂成恒星。
+    const evidenceMap = new Map()
+    for (const e of [...(old.evidence || []), ...(item.evidence || [])]) {
+      const key = [e.kind || '', e.sessionId || '', e.turnSeq ?? '', e.role || '', e.at || ''].join('|')
+      if (!evidenceMap.has(key)) evidenceMap.set(key, e)
+    }
     const patched = {
       ...old,
       tier: stronger,
-      lastHit: now,
-      hitDays: (old.hitDays || 0) + 1,
-      hits: (old.hits || 0) + 1,
+      ...(touch ? { lastHit: now, hitDays: (old.hitDays || 0) + 1, hits: (old.hits || 0) + 1 } : {}),
+      evidence: [...evidenceMap.values()].slice(-24),
     }
     // 后一句更长更完整 → 正文换成新的，旧正文留在 revisions 里可溯源
-    const newer = rewritten && String(item.text).length > String(old.text).length + 6
+    const newer = allowRewrite && rewritten && String(item.text).length > String(old.text).length + 6
     if (newer) {
-      patched.revisions = [...(old.revisions || []), { field: 'text', from: old.text, to: item.text, at: now, by: 'rule' }].slice(-10)
+        patched.revisions = [...(old.revisions || []), { field: 'text', from: old.text, to: item.text, at: now, by }].slice(-10)
       patched.text = item.text
       patched.supersedes = [...new Set([...(old.supersedes || []), old.text])].slice(-5)
     }
-    restamp(patched, 'rule', now)
+    // 模型合并只追加证据；不把用户亲手写的条目标成模型产出。
+    restamp(patched, old.stamp?.by === 'user' ? 'user' : by, now)
     store.save(patched)
-    store.audit('merge', { id: old.id, from: item.id, tier: stronger, why: rewritten ? 'rewrite' : 'near-dup' })
+    store.audit('merge', { id: old.id, from: item.id, tier: stronger, why: rewritten ? 'rewrite' : 'near-dup', touch, by, rewroteText: newer })
     return { merged: true, item: patched, reason: rewritten ? 'rewrite' : 'near-dup' }
   }
   return { merged: false, item: null }

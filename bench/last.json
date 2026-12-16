@@ -1,0 +1,17 @@
+{
+  "at": "2026-12-08T04:01:14.563Z",
+  "queries": 25,
+  "corpus": 51,
+  "hit1": 96,
+  "hit5": 100,
+  "mrr": 0.973,
+  "loose": 16,
+  "p50ms": 0.58,
+  "p95ms": 1.91,
+  "avgBytes": 189,
+  "worstBytes": 474,
+  "recoverHits": 3,
+  "recoverModes": 3,
+  "recoverChars": 2479,
+  "leaks": 0
+}

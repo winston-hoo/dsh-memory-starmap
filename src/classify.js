@@ -22,8 +22,10 @@ export const TIER_DAYS = Object.fromEntries(TIERS.filter((t) => t.days !== null)
 // ---- 密级 ----
 
 const SECRET_RULES = [
-  { re: /(密码|口令|passwd|password|api\s*[_-]?\s*key|secret\s*[_-]?\s*key|私钥|秘钥|access\s*token|bearer\s+[a-z0-9])/i, level: 3, why: '疑似凭据' },
-  { re: /(\bsk-[A-Za-z0-9]{8,}|ghp_[A-Za-z0-9]{10,}|xox[bap]-[A-Za-z0-9-]{10,})/, level: 3, why: '疑似密钥串' },
+  { re: /(密码|口令|passwd|password|api\s*[_-]?\s*key|secret\s*[_-]?\s*key|私钥|秘钥|access\s*token|refresh\s*token|bearer\s+[a-z0-9]|authorization\s*[:=])/i, level: 3, why: '疑似凭据' },
+  { re: /(\bsk-[A-Za-z0-9_-]{8,}|github_pat_[A-Za-z0-9_]{10,}|gh[pousr]_[A-Za-z0-9]{10,}|glpat-[A-Za-z0-9_-]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})/, level: 3, why: '疑似密钥串' },
+  { re: /(-----BEGIN [A-Z ]*PRIVATE KEY-----|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/, level: 3, why: '私钥或令牌' },
+  { re: /([a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]{1,}@|(?:密码|口令|token|secret|key)\s*(?:是|为|[:：=])\s*[^\s，。；;]{3,})/i, level: 3, why: '含明文凭据' },
   { re: /(身份证|银行卡|信用卡|社保号|护照号|验证码|\b\d{17}[\dxX]\b)/, level: 3, why: '身份/支付信息' },
   { re: /(私密|只跟你说|别告诉|不要外传|保密)/, level: 3, why: '用户明示保密' },
   { re: /(工资|薪资|收入|报价|合同金额|成本价|利润|流水|余额)/, level: 2, why: '财务信息' },
@@ -125,7 +127,38 @@ export function judgeImportance(text, { secrecy = 1, region = 'knowledge' } = {}
 // ---- 标签 ----
 
 const TECH_WORDS = ['Spring Boot', 'SpringBoot', 'Vue3', 'Vue 3', 'Vue', 'React', 'TypeScript', 'Node.js', 'Java', 'Python', '微信小程序', '小程序', 'MySQL', 'Redis', 'Docker', 'Kubernetes', 'SQLite', 'jQuery', 'RuoYi', 'uni-app', 'HBuilderX', 'DSH', 'DeepSeek']
-const TOPIC_WORDS = ['资产预警', '停车场', '报文', '星图', '记忆', '小说', '关山灯', '股票', '中国西电', '荣联科技', '集合竞价', 'ISO', '申报', '专利', '论文', '汇报', '竞品', '剪贴板', '插件']
+const TOPIC_WORDS = ['记忆插件', '记忆星图', '星图', 'LibreTV', '公众号', '公众号选题', '资产预警', '停车场', '报文', '小说', '关山灯', '股票', '中国西电', '荣联科技', '集合竞价', 'ISO', '申报', '专利', '论文', '竞品', '剪贴板', '上下文压缩', '检索评测']
+
+// 主题归一：同义词并到一个稳定主题；太泛的词只用于检索，不拿来成团。
+export const TOPIC_ALIASES = {
+  '记忆': '记忆插件', '记忆库': '记忆插件', '记忆系统': '记忆插件', '记忆星图': '记忆插件', 'dsh-memory-starmap': '记忆插件', 'starmap': '记忆插件',
+  '记忆插件': '记忆插件', '星图': '记忆插件', '公众号选题': '公众号', '公众号文章': '公众号',
+  '检索评测': '记忆检索', '检索': '记忆检索', 'recall': '记忆检索', 'BM25': '记忆检索',
+}
+const GENERIC_TAGS = new Set(['插件', '汇报', '代码', '项目', '工作', '总结', '问题', '任务', '请求', '文档', '系统', '开发', '测试', '功能', '优化', '汇报', '知识', '经历', '其他', '杂项', 'workspace', 'DSH'])
+export function canonicalTopic(tag) {
+  const s = String(tag || '').trim()
+  if (!s) return ''
+  const k = Object.entries(TOPIC_ALIASES).find(([from]) => from.toLowerCase() === s.toLowerCase())
+  const v = k ? k[1] : s
+  return GENERIC_TAGS.has(v) ? '' : v.slice(0, 18)
+}
+
+export function scopeOf(cwd) {
+  const raw = String(cwd || '').replace(/[\\/]+$/, '')
+  if (!raw) return { kind: 'global', id: 'global', label: '全局', cwd: '' }
+  const name = raw.split(/[\\/]/).pop() || '工作区'
+  return { kind: 'project', id: `project:${name.toLowerCase()}`, label: name, cwd: raw }
+}
+
+export function semanticTopics(item) {
+  const out = []
+  for (const tag of [...(item?.topics || []), ...(item?.tags || [])]) {
+    const t = canonicalTopic(tag)
+    if (t && !out.includes(t)) out.push(t)
+  }
+  return out
+}
 
 /** 句子里有没有领域词（技术栈 / 长期主题）。 */
 export function hasTechWord(text) {
@@ -136,18 +169,15 @@ export function hasTechWord(text) {
 export function extractTags(text, { cwd = '', secrecy = 1 } = {}) {
   const s = String(text || '')
   const tags = new Set()
-  for (const w of [...TECH_WORDS, ...TOPIC_WORDS]) if (s.includes(w)) tags.add(w)
+  for (const w of [...TOPIC_WORDS, ...TECH_WORDS]) if (s.includes(w)) { const t = canonicalTopic(w); if (t) tags.add(t) }
   // 机密条目不抽自由标识符：标签会出现在筛选器上，等于二次泄露。
   if (secrecy < 3) {
     for (const m of s.matchAll(/\b[a-zA-Z][a-zA-Z0-9]*(?:[-_][a-zA-Z0-9]+){1,4}\b/g)) {
       const w = m[0]
-      if (w.length >= 5 && w.length <= 40) tags.add(w)
+      if (w.length >= 5 && w.length <= 40) { const t = canonicalTopic(w); if (t) tags.add(t) }
     }
   }
-  if (cwd) {
-    const base = String(cwd).replace(/[\\/]+$/, '').split(/[\\/]/).pop()
-    if (base && base.length >= 2 && !base.startsWith('__')) tags.add(base)
-  }
+  // cwd/项目名是作用域（scope），不是语义主题；这里刻意不再把目录名塞进标签。
   return [...tags].slice(0, 6)
 }
 
@@ -157,6 +187,7 @@ export function classify(text, { sessionSecrecy = 1, cwd = '', force = {}, hits 
   const s = String(text || '').trim()
   const secrecy = judgeSecrecy(s, sessionSecrecy)
   const tags = extractTags(s, { cwd, secrecy: secrecy.level })
+  const scope = scopeOf(cwd)
   const region = force.region || judgeRegion(s, tags)
   const tier = judgeTier(s, region, { tags, hits, hitDays, revisions, force: force.tier })
   const importance = force.importance !== undefined ? force.importance : judgeImportance(s, { secrecy: secrecy.level, region })
@@ -164,6 +195,8 @@ export function classify(text, { sessionSecrecy = 1, cwd = '', force = {}, hits 
   return {
     region,
     tags,
+    topics: [...tags],
+    scope,
     tier,
     secrecy: secrecy.level,
     secrecyWhy: secrecy.why,

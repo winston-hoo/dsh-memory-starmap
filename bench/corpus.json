@@ -1,0 +1,80 @@
+{
+  "note": "召回基准语料：id 由 bench-recall.mjs 固定注入，避免 id 随机导致期望对不上。干扰项（distract）故意和正例共享表面词汇，用来压门槛。",
+  "items": [
+    { "id": "c01", "text": "出站节流器把请求扣住 470 秒，所以免费网关返回 429", "context": "DSH · billion-context 排查", "tags": ["DSH"], "ageDays": 12, "importance": 0.7 },
+    { "id": "c02", "text": "网关建议换成仍在维护的 NapCat 或 LLOneBot", "context": "DSH · 安装 DSH aureth-labs 插件", "tags": ["DSH"], "ageDays": 40, "importance": 0.5 },
+    { "id": "c03", "text": "这个页面加载慢是因为图片太大", "context": "wechat-writer · 排版", "tags": [], "ageDays": 5, "importance": 0.9 },
+
+    { "id": "c04", "text": "插件不跨 profile 生效，所以模型选择器里没有", "context": "dsh-data-web · DSH 插件安装与验证", "tags": ["DSH"], "ageDays": 30, "importance": 0.6 },
+    { "id": "c05", "text": "这个 profile 的依赖装了三次都没成功", "context": "dsh-data-web · 环境", "tags": [], "ageDays": 3, "importance": 0.8 },
+
+    { "id": "c06", "text": "停车平台 park_platform 不要迁移 React，测试不足风险太大", "context": "youting · 技术选型", "tags": ["park_platform", "Vue3"], "ageDays": 60, "importance": 0.9 },
+    { "id": "c07", "text": "这个平台挺好用的，慢慢做", "context": "youting · 闲聊", "tags": [], "ageDays": 2, "importance": 1 },
+
+    { "id": "c08", "text": "物业管理员页面要新增主管理员字段，权限按园区隔离", "context": "youting · 主管理员字段", "tags": ["youting"], "ageDays": 20, "importance": 0.8 },
+    { "id": "c09", "text": "园区的车位总数统计要按月刷新", "context": "youting · 报表", "tags": [], "ageDays": 4, "importance": 0.7 },
+
+    { "id": "c10", "text": "这个进程是在安装之前启动的，所以还没有加载新安装的 opencode2dsh 插件", "context": "dsh-data-web · DSH 插件安装与验证", "tags": ["opencode2dsh", "DSH"], "ageDays": 25, "importance": 0.7 },
+    { "id": "c11", "text": "opencode 的配置文件放在用户目录下", "context": "dsh-data-web · 环境", "tags": ["opencode"], "ageDays": 90, "importance": 0.4 },
+
+    { "id": "c12", "text": "网关建议换成仍在维护的 NapCat、LLOneBot、Lagrange，或任何 OneBot v11 实现", "context": "DSH · 安装 DSH aureth-labs 插件", "tags": ["DSH", "QQ"], "ageDays": 45, "importance": 0.6 },
+    { "id": "c13", "text": "今天的群聊记录整理归档一下", "context": "Aurabot · QQ", "tags": [], "ageDays": 6, "importance": 0.5 },
+
+    { "id": "c14", "text": "月租车涨到 380 元后三个月内流失了 27 辆，续费率掉到 82%", "context": "T.I.T文创园 · 定价复盘", "tags": ["停车场"], "ageDays": 35, "importance": 0.85 },
+    { "id": "c15", "text": "临时停车按半小时计费，不足半小时按半小时算", "context": "T.I.T文创园 · 收费规则", "tags": ["停车场"], "ageDays": 8, "importance": 0.6 },
+
+    { "id": "c16", "text": "星图布局在 Node 进程里同步计算，超过约 1500 条会卡", "context": "DSH · 记忆星图", "tags": ["星图", "DSH"], "ageDays": 15, "importance": 0.7 },
+    { "id": "c17", "text": "这张图的配色方案再调一版", "context": "wechat-writer · 排版", "tags": [], "ageDays": 1, "importance": 0.9 },
+
+    { "id": "c18", "text": "公众号推文的正文排版用内联样式，剧照放段落之间", "context": "wechat-writer · 排版", "tags": ["wechat-writer"], "ageDays": 10, "importance": 0.7 },
+    { "id": "c19", "text": "这篇推文的标题太长，要再短一点", "context": "wechat-writer · 选题", "tags": [], "ageDays": 2, "importance": 0.6 },
+
+    { "id": "c20", "text": "永远不要假装删除——删除只能在面板里手动做", "context": "DSH · 记忆星图", "tags": ["记忆", "星图"], "ageDays": 50, "importance": 1 },
+    { "id": "c21", "text": "这条记忆的标签再加一下项目名", "context": "DSH · 记忆星图", "tags": ["记忆"], "ageDays": 3, "importance": 0.5 },
+
+    { "id": "c22", "text": "NAS 备份走 nightly rsync 到第二块盘，保留 30 天快照", "context": "TgAgent · 运维", "tags": ["NAS"], "ageDays": 22, "importance": 0.65 },
+    { "id": "c23", "text": "备份盘的容量还剩下 2T", "context": "TgAgent · 运维", "tags": [], "ageDays": 7, "importance": 0.4 },
+
+    { "id": "c24", "text": "构建失败是 V8 堆内存用尽，要加 --max-old-space-size", "context": "dsh-data-web · 构建", "tags": ["Node.js"], "ageDays": 18, "importance": 0.75 },
+    { "id": "c25", "text": "构建脚本放在 scripts 目录下统一管理", "context": "dsh-data-web · 构建", "tags": [], "ageDays": 60, "importance": 0.3 },
+
+    { "id": "c26", "text": "用户偏好：所有回答都用简体中文，代码标识符保留原文", "context": "DSH · 偏好", "tags": ["偏好"], "ageDays": 100, "importance": 1, "region": "person" },
+    { "id": "c27", "text": "中文分词可以用 nodejieba 试试", "context": "DSH · 记忆星图", "tags": ["记忆"], "ageDays": 5, "importance": 0.5 },
+
+    { "id": "c28", "text": "钉钉消息监听走 dws event 长连接，审批事件也能收", "context": "TgAgent · 钉钉", "tags": ["钉钉"], "ageDays": 14, "importance": 0.7 },
+    { "id": "c29", "text": "钉钉群的机器人每天发一条日报", "context": "TgAgent · 钉钉", "tags": [], "ageDays": 30, "importance": 0.5 },
+
+    { "id": "c30", "text": "中国西电现在的主线逻辑是特高压招标", "context": "TgAgent · 股票", "tags": ["股票", "中国西电"], "ageDays": 40, "importance": 0.6 },
+    { "id": "c31", "text": "这条公告要看三遍再决定", "context": "TgAgent · 股票", "tags": [], "ageDays": 2, "importance": 0.6 },
+
+    { "id": "c32", "text": "口令疑似泄露，先在所有设备上换密码再开后门审计", "context": "DSH · 安全", "tags": ["安全"], "ageDays": 9, "importance": 0.9 },
+    { "id": "c33", "text": "这个按钮点了没有反应", "context": "dsh-data-web · 前端", "tags": [], "ageDays": 1, "importance": 0.4 },
+
+    { "id": "c34", "text": "元件库的封装命名统一用 封装类型_引脚数_间距", "context": "TgAgent · 硬件", "tags": ["元件库"], "ageDays": 28, "importance": 0.7 },
+    { "id": "c35", "text": "命名这件事改天再讨论", "context": "TgAgent · 硬件", "tags": [], "ageDays": 6, "importance": 0.4 },
+
+    { "id": "c36", "text": "亲子共读绘本优先选无字书和翻翻书", "context": "TgAgent · 育儿", "tags": [], "ageDays": 33, "importance": 0.6, "region": "person" },
+    { "id": "c37", "text": "推荐一套便宜的收纳盒", "context": "TgAgent · 生活", "tags": [], "ageDays": 3, "importance": 0.4 },
+
+    { "id": "c38", "text": "WAL 文件增长到 40MB，checkpoint 之后降回 2MB", "context": "DSH · 记忆星图", "tags": ["SQLite"], "ageDays": 11, "importance": 0.6 },
+    { "id": "c39", "text": "磁盘占用统计要在面板上显示", "context": "DSH · 记忆星图", "tags": [], "ageDays": 20, "importance": 0.5 },
+
+    { "id": "c40", "text": "关键词命中率低于 0.34 直接不进榜，宁可少给不给错的", "context": "DSH · 记忆星图", "tags": ["记忆"], "ageDays": 26, "importance": 0.8 },
+    { "id": "c41", "text": "这个榜单的样式再做一版", "context": "wechat-writer · 排版", "tags": [], "ageDays": 2, "importance": 0.7 },
+
+    { "id": "c42", "text": "false 被拼成 flase，导致字段名校验一直失败", "context": "dsh-data-web · 前端", "tags": ["TypeScript"], "ageDays": 16, "importance": 0.7 },
+    { "id": "c43", "text": "这个字段加上之后表单就能提交了", "context": "dsh-data-web · 前端", "tags": [], "ageDays": 4, "importance": 0.5 },
+
+    { "id": "c44", "text": "npm install failed because the lockfile was out of sync", "context": "dsh-data-web · 依赖", "tags": ["npm"], "ageDays": 19, "importance": 0.65 },
+    { "id": "c45", "text": "install 完记得重跑一次测试", "context": "dsh-data-web · 依赖", "tags": [], "ageDays": 7, "importance": 0.4 },
+
+    { "id": "c46", "text": "面板打不开是 slots 服务没拿到，控制台会报 undefined", "context": "DSH · 记忆星图", "tags": ["DSH"], "ageDays": 13, "importance": 0.7 },
+    { "id": "c47", "text": "页面的字体再大一号比较好看", "context": "wechat-writer · 排版", "tags": [], "ageDays": 2, "importance": 0.6 },
+
+    { "id": "c48", "text": "车场收入下降主要来自临停单价下调，车次并没有减少", "context": "T.I.T文创园 · 经营诊断", "tags": ["停车场"], "ageDays": 24, "importance": 0.8 },
+    { "id": "c49", "text": "这个月的报表模板换一下", "context": "T.I.T文创园 · 报表", "tags": [], "ageDays": 5, "importance": 0.4 },
+
+    { "id": "c50", "text": "关门山写到第十一卷了，男主陈牧云的核心动机是守护铁门关", "context": "TgAgent · 小说", "tags": ["关门山"], "ageDays": 48, "importance": 0.65 },
+    { "id": "c51", "text": "这本书的封面设计得不错", "context": "TgAgent · 小说", "tags": [], "ageDays": 3, "importance": 0.4 }
+  ]
+}

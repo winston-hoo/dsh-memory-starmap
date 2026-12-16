@@ -29,7 +29,7 @@ test('休眠：60 天没用到且亮度低才休眠', () => {
   const sweeper = createSweeper({ getStore: () => store, cfg: { dormantDays: 60, archiveDays: 180 } })
 
   const fresh = seed(store, { text: '昨天刚记的一条', ageDays: 1 })
-  const stale = seed(store, { text: '三个月没用到的旧事', ageDays: 90 })
+  const stale = seed(store, { text: '很久没用、清晰度已经很低的旧事', ageDays: 300 })
 
   const result = sweeper.run(NOW)
   assert.equal(result.sleeping, undefined, '返回值里没有 sleeping 字段')

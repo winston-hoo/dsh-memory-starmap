@@ -43,7 +43,7 @@ test('memory_write 入库并判级', async () => {
   await assert.rejects(() => write.execute({ text: '   ' }), /不能为空/)
 })
 
-test('memory_recall 命中并刷新 lastHit，默认排除 L3', async () => {
+test('memory_recall 是只读的，默认排除 L3；只有显式 used 才累计使用', async () => {
   const cwd = 'D:/__starmap_tool_test__'
   const store = openStore(cwd)
   store.replaceAll([])
@@ -66,9 +66,16 @@ test('memory_recall 命中并刷新 lastHit，默认排除 L3', async () => {
   assert.ok(withSecret.items.some((x) => x.secrecy === 3), 'includeSecret 时返回 L3')
 
   const before = store.all().find((x) => x.text.includes('停车场'))
-  assert.ok(before.lastHit > 0)
+  assert.equal(before.lastHit || 0, 0, '召回只读，不改 lastHit')
+  assert.equal(before.hits || 0, 0, '召回不等于采用，不改 hits')
   const again = store.all().find((x) => x.id === before.id)
-  assert.ok((again.hits || 0) >= 1, '命中后 hits 增加')
+  assert.equal(again.hits || 0, 0)
+  const used = await tools.registry.get('memory').execute({ action: 'used', ids: [before.id] })
+  assert.ok(used.updated.includes(before.id))
+  const after = store.get(before.id)
+  assert.ok(after.lastHit > 0)
+  assert.equal(after.hits, 1, '显式采用后 hits 增加')
+  assert.ok(after.hitDays >= 1)
 })
 
 test('memory_forget 只休眠/归档，不删除', async () => {  const cwd = 'D:/__starmap_tool_test__'

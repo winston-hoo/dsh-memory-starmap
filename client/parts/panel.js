@@ -100,6 +100,14 @@ function LibraryPage({ toast, onChanged }) {
     if (r.ok) { load(); onChanged?.() }
   }
 
+  const mergeInto = async (item) => {
+    const targetId = window.prompt('把这条合并到哪条记忆？请输入目标记忆 id（原条目会留档，不删除）', '')
+    if (!targetId || targetId === item.id) return
+    const r = await post('/library/merge', { sourceId: item.id, targetId: targetId.trim() })
+    toast(r.message || (r.ok ? '已合并' : '合并失败'), r.ok ? 'ok' : 'err')
+    if (r.ok) { load(); onChanged?.() }
+  }
+
   // 被推翻的旧条目：点「查新」把取代它的那条捞出来，而不是让人自己去搜
   const showSuccessor = async (item) => {
     const r = await get('/memory/get?id=' + encodeURIComponent(item.supersededBy))
@@ -160,9 +168,14 @@ function LibraryPage({ toast, onChanged }) {
             item.invalidAt ? h('span', { className: 'ms-chip warn' }, '当时') : null,
             item.supersededBy ? h('span', { className: 'ms-chip warn', title: '后来被新的结论取代了，点「查新」看现在用哪个' }, '已被推翻') : null,
             item.archivedAt ? h('span', { className: 'ms-chip dead' }, '归档') : null,
+            item.pinned ? h('span', { className: 'ms-chip', title: '置顶：永不自动休眠/归档' }, '📌 置顶') : null,
+            Number.isFinite(Number(item.confidence)) && Number(item.confidence) < 1 ? h('span', { className: 'ms-chip warn', title: '召回/审核置信度' }, `置信 ${Math.round(Number(item.confidence) * 100)}%`) : null,
             (item.tags || []).map((t) => h('span', { key: 't' + t, className: 'ms-tag' }, t)),
             h('span', { className: 'ms-time' }, new Date(item.at || Date.now()).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }))
           ),
+          (item.evidence || []).length || (item.topics || []).length ? h('div', { className: 'ab-muted ab-small', style: { marginTop: 4 } },
+            (item.topics || []).length ? `主题：${item.topics.join(' / ')}　` : '',
+            (item.evidence || []).length ? `证据 ${item.evidence.length} 条：` + item.evidence.slice(-2).map((e) => `[${e.kind || '来源'}${e.at ? ' ' + new Date(e.at).toLocaleDateString('zh-CN') : ''}] ${String(e.excerpt || '').slice(0, 46)}`).join('；') : '') : null,
           isEdit ? h('div', { className: 'ms-editbar' },
             h('select', { className: 'ab-input sm', value: edit.region, onChange: (e) => setEdit({ ...edit, region: e.target.value }) },
               ['person', 'event', 'knowledge', 'core'].map((v) => h('option', { key: v, value: v }, REGION_LABEL[v]))),
@@ -184,6 +197,13 @@ function LibraryPage({ toast, onChanged }) {
             ? h('button', { type: 'button', className: 'ms-btn sm', onClick: () => toggleState(item, 'wake') }, '唤醒')
             : h('button', { type: 'button', className: 'ms-btn sm', onClick: () => toggleState(item, 'sleep') }, '休眠'),
           item.archivedAt ? null : h('button', { type: 'button', className: 'ms-btn sm', onClick: () => toggleState(item, 'archive') }, '归档'),
+          item.pinned
+            ? h('button', { type: 'button', className: 'ms-btn sm', onClick: () => toggleState(item, 'unpin') }, '取消置顶')
+            : h('button', { type: 'button', className: 'ms-btn sm', onClick: () => toggleState(item, 'pin') }, '📌 置顶'),
+          item.invalidAt
+            ? h('button', { type: 'button', className: 'ms-btn sm', onClick: () => toggleState(item, 'rollback') }, '恢复有效')
+            : h('button', { type: 'button', className: 'ms-btn sm', onClick: () => toggleState(item, 'outdated') }, '标为过时'),
+          h('button', { type: 'button', className: 'ms-btn sm', title: '把重复条目合并到另一条（留档可回滚）', onClick: () => mergeInto(item) }, '合并'),
           h('button', { type: 'button', className: 'ms-btn sm danger', onClick: () => remove(item) }, '删')
         )
       )
@@ -195,6 +215,49 @@ function LibraryPage({ toast, onChanged }) {
       h('button', { type: 'button', className: 'ms-btn sm', disabled: page + 1 >= totalPages, onClick: () => setPage(page + 1) }, '下一页')
     )
   )
+}
+
+// ---------------- 收件箱页（候选审核） ----------------
+
+function InboxPage({ toast, onChanged }) {
+  const [status, setStatus] = useState('pending')
+  const [list, setList] = useState([])
+  const [busy, setBusy] = useState(false)
+  const load = useCallback(async () => {
+    setBusy(true)
+    const r = await get('/inbox?status=' + encodeURIComponent(status))
+    setBusy(false)
+    if (r.ok) setList((r.list || []).map((c) => ({ ...c, draftText: c.item?.text || '', draftTopics: (c.item?.topics || c.item?.tags || []).join(' ') })))
+    else toast(r.message || '读取失败', 'err')
+  }, [status, toast])
+  useEffect(() => { load() }, [load])
+  const review = async (c, action) => {
+    const r = await post('/inbox/review', { id: c.id, action, text: c.draftText, tags: c.draftTopics.split(/[\s,，]+/).filter(Boolean) })
+    toast(r.message || (r.ok ? '已处理' : '处理失败'), r.ok ? 'ok' : 'err')
+    if (r.ok) { load(); onChanged?.() }
+  }
+  return h('div', { className: 'ms-lib' },
+    h('div', { className: 'ms-bar' },
+      h(Tab, { value: status, onChange: setStatus, options: [{ value: 'pending', label: '待审核' }, { value: 'accepted', label: '已接收' }, { value: 'rejected', label: '已驳回' }] }),
+      h('button', { type: 'button', className: 'ms-btn', onClick: load }, busy ? '读取中…' : '刷新'),
+      h('span', { className: 'ms-grow' }),
+      h('span', { className: 'ab-muted ab-small' }, `共 ${list.length} 条`)),
+    h('div', { className: 'ms-rows' }, list.map((c) => h('div', { key: c.id, className: 'ms-row' },
+      h('div', { className: 'ms-rowmain' },
+        h('div', { className: 'ms-meta' },
+          h('span', { className: 'ms-chip warn' }, `置信度 ${Math.round((c.confidence || 0) * 100)}%`),
+          c.item?.region ? h('span', { className: 'ms-chip' }, REGION_LABEL[c.item.region] || c.item.region) : null,
+          h('span', { className: 'ms-time' }, new Date(c.at).toLocaleString('zh-CN'))),
+        c.status === 'pending'
+          ? h('textarea', { className: 'ab-input ms-edit', value: c.draftText, onChange: (e) => setList((cur) => cur.map((x) => x.id === c.id ? { ...x, draftText: e.target.value } : x)) })
+          : h('div', { className: 'ms-text' }, c.draftText),
+        h('input', { className: 'ab-input', placeholder: '主题，空格分隔（接收后可改）', value: c.draftTopics, disabled: c.status !== 'pending', onChange: (e) => setList((cur) => cur.map((x) => x.id === c.id ? { ...x, draftTopics: e.target.value } : x)) }),
+        h('div', { className: 'ab-muted ab-small', style: { marginTop: 4 } }, (c.reasons || []).join('；') + (c.sessionId ? `　来源会话：${c.sessionId}` : '')),
+        c.status !== 'pending' ? h('div', { className: 'ab-muted ab-small' }, c.status === 'accepted' ? '已接收为星图条目' : `已驳回：${c.reason || ''}`) : null),
+      c.status === 'pending' ? h('div', { className: 'ms-rowops' },
+        h('button', { type: 'button', className: 'ms-btn sm primary', onClick: () => review(c, 'accept') }, '接收进星图'),
+        h('button', { type: 'button', className: 'ms-btn sm danger', onClick: () => review(c, 'reject') }, '驳回')) : null))),
+    !list.length ? h('div', { className: 'ab-empty' }, h('div', { className: 'big' }, '📥'), busy ? '读取中…' : status === 'pending' ? '收件箱是空的：没有猜测性记忆混进星图' : '这里还没有记录') : null)
 }
 
 // ---------------- 恢复包页 ----------------
@@ -297,8 +360,8 @@ function SettingsPage({ toast, onChanged }) {
   const [state, setState] = useState(null)
   const [busy, setBusy] = useState('')
   const [sample, setSample] = useState(null)
-  const [breakdown, setBreakdown] = useState(null)
-  const [limit, setLimit] = useState(200)
+  const [job, setJob] = useState(null)
+  const [limit, setLimit] = useState(0)
 
   const load = useCallback(async () => {
     const r = await get('/state')
@@ -308,16 +371,48 @@ function SettingsPage({ toast, onChanged }) {
   useEffect(() => { load() }, [load])
 
   const scan = async (preview) => {
-    setBusy(preview ? 'preview' : 'scan')
-    const r = await post('/scan', { preview: Boolean(preview), limit: Number(limit) || 60 })
-    setBusy('')
-    toast(r.message || (r.ok ? '扫描完成' : '扫描失败'), r.ok ? 'ok' : 'err')
-    if (r.ok) {
-      setSample(Array.isArray(r.sample) ? r.sample : [])
-      setBreakdown(Array.isArray(r.byCwd) ? r.byCwd : [])
-      if (!preview) { load(); onChanged?.() }
+    setBusy(preview ? 'preview' : 'starting')
+    const r = await post('/scan', { preview: Boolean(preview), limit: Math.max(0, Number(limit) || 0) })
+    if (preview) {
+      setBusy('')
+      toast(r.message || (r.ok ? '预览完成' : '预览失败'), r.ok ? 'ok' : 'err')
+      setJob(r.job || null)
+      if (r.ok) setSample(Array.isArray(r.details) ? r.details : [])
+      return
+    }
+    if (r.ok && r.job?.running) {
+      setJob(r.job)
+      setBusy('scan')
+      toast('语义扫描在后台运行，可以离开设置页', 'ok')
+    } else {
+      setBusy('')
+      setJob(r.job || null)
+      toast(r.message || (r.ok ? '扫描完成' : '扫描失败'), r.ok ? 'ok' : 'err')
+      load(); onChanged?.()
     }
   }
+
+  useEffect(() => {
+    if (busy !== 'scan') return undefined
+    let stopped = false
+    const tick = async () => {
+      const r = await get('/scan/status')
+      if (stopped || !r.ok) return
+      setJob(r.job)
+      if (!r.job?.running) {
+        setBusy('')
+        toast(r.job?.message || '扫描结束', r.job?.phase === 'done' ? 'ok' : 'err')
+        load(); onChanged?.()
+      }
+    }
+    const timer = setInterval(tick, 1200)
+    tick()
+    return () => { stopped = true; clearInterval(timer) }
+  }, [busy, toast, load, onChanged])
+
+  useEffect(() => {
+    if (state?.scan?.phase && state.scan.phase !== 'idle' && !job) setJob(state.scan)
+  }, [state, job])
 
   const exportAll = async () => {
     const r = await get('/export')
@@ -352,12 +447,16 @@ function SettingsPage({ toast, onChanged }) {
               if (r.ok) load()
             },
           }),
-          h('span', null, state?.config?.autoCapture ? '每轮结束自动记' : '关着（只手动扫描）')
+          h('span', null, state?.config?.autoCapture ? '每轮结束由模型提炼' : '关着（只手动扫描）')
         )
       ),
       h('div', { className: 'ms-kv' },
         h('span', null, '自动记累计'),
-        h('b', null, `${state?.auto?.captured || 0} 条 / 合并 ${state?.auto?.merged || 0} / 跳过 ${state?.auto?.skipped || 0}`)
+        h('b', null, `${state?.auto?.captured || 0} 条 / 合并 ${state?.auto?.merged || 0} / 待确认 ${state?.auto?.pending || 0} / 失败 ${state?.auto?.failed || 0}`)
+      ),
+      h('div', { className: 'ms-kv' },
+        h('span', null, '语义模型'),
+        h('b', null, state?.llm?.ready ? `${state.llm.provider} / ${state.llm.model}` : (state?.llm?.error || '读取中…'))
       ),
       h('div', { className: 'ms-kv' },
         h('span', null, '自动整理'),
@@ -415,14 +514,15 @@ function SettingsPage({ toast, onChanged }) {
         h('label', { className: 'gl-zoom', style: { marginRight: 4 } },
           '扫描最近 ',
           h('input', {
-            type: 'number', min: '5', max: '200', step: '5', value: String(limit),
+            type: 'number', min: '0', max: '1000', step: '1', value: String(limit),
             className: 'ab-input sm', style: { width: 76 },
-            onChange: (e) => setLimit(Number(e.target.value) || 60),
+            onChange: (e) => setLimit(Math.max(0, Number(e.target.value) || 0)),
           }),
-          ' 个会话'
+          ' 个会话（0 = 全部历史）'
         ),
-        h('button', { type: 'button', className: 'ms-btn primary', onClick: () => scan(false), disabled: Boolean(busy) }, busy === 'scan' ? '扫描中…' : '开始扫描'),
-        h('button', { type: 'button', className: 'ms-btn', onClick: () => scan(true), disabled: Boolean(busy) }, busy === 'preview' ? '预览中…' : '先看看能扫到什么'),
+        h('button', { type: 'button', className: 'ms-btn primary', onClick: () => scan(false), disabled: Boolean(busy) }, busy === 'scan' || busy === 'starting' ? '扫描中…' : '开始语义扫描'),
+        h('button', { type: 'button', className: 'ms-btn', onClick: () => scan(true), disabled: Boolean(busy) }, busy === 'preview' ? '模型预览中…' : '预览几条'),
+        busy === 'scan' ? h('button', { type: 'button', className: 'ms-btn', onClick: async () => { const r = await post('/scan/cancel', {}); toast(r.message || (r.ok ? '正在停止…' : '取消失败'), r.ok ? 'ok' : 'err') } }, '停止扫描') : null,
         h('button', { type: 'button', className: 'ms-btn', onClick: exportAll }, '导出 JSON'),
         h('button', {
           type: 'button',
@@ -438,22 +538,25 @@ function SettingsPage({ toast, onChanged }) {
         }, busy === 'sweep' ? '整理中…' : '现在整理'),
         h('button', { type: 'button', className: 'ms-btn', onClick: load }, '刷新')
       ),
-      breakdown && breakdown.length
+      job && job.phase !== 'idle'
         ? h('div', { className: 'ms-sample' },
-          h('div', { className: 'ms-sampletitle' }, '这次扫到的工作区（会话 / 候选句）'),
-          breakdown.map((g) => h('div', { key: 'bd' + g.dir, className: 'ms-sampleline' },
-            `${g.dir.split(/[\\/]/).filter(Boolean).slice(-1)[0] || g.dir} · ${g.sessions} 会话 / ${g.candidates} 句`
-          ))
+          h('div', { className: 'ms-sampletitle' }, `语义扫描 · ${job.phase}${job.running ? '（进行中）' : ''}`),
+          h('div', { className: 'ms-sampleline' }, `会话 ${job.doneSessions || 0}/${job.totalSessions || 0} · 分块 ${job.doneChunks || 0}/${job.totalChunks || 0} · 调用模型 ${job.calls || 0} 次`),
+          h('div', { className: 'ms-sampleline' }, `新增 ${job.added || 0} · 合并 ${job.merged || 0} · 低置信待确认 ${job.queued || 0} · 失败分块 ${job.failedChunks || 0} · 已跳过已完成分块 ${job.skippedChunks || 0}`),
+          job.model?.provider || job.model?.model ? h('div', { className: 'ms-sampleline' }, `模型：${job.model.provider || '—'} / ${job.model.model || '—'}`) : null,
+          job.currentSession && job.running ? h('div', { className: 'ms-sampleline' }, `当前会话：${job.currentSession}`) : null,
+          job.message ? h('div', { className: 'ms-sampleline' }, job.message) : null,
+          (job.errors || []).slice(-3).map((e, i) => h('div', { key: 'je' + i, className: 'ms-sampleline' }, `失败：${e.context || e.sessionId || ''} — ${e.error}`))
         )
         : null,
       sample && sample.length
         ? h('div', { className: 'ms-sample' },
-          h('div', { className: 'ms-sampletitle' }, `规则挑出的句子（前 ${sample.length} 条，还没入库）`),
-          sample.map((t, i) => h('div', { key: 'sp' + i, className: 'ms-sampleline' }, `${i + 1}. ${t}`))
+          h('div', { className: 'ms-sampletitle' }, `模型提炼的预览（前 ${sample.length} 条，还没入库）`),
+          sample.map((it, i) => h('div', { key: 'sp' + i, className: 'ms-sampleline' }, `${i + 1}. ${it.text}（${it.region} · ${(it.topics || []).join('、')} · 置信 ${Number(it.confidence || 0).toFixed(2)}）`))
         )
         : null,
       h('p', { className: 'ab-desc', style: { marginBottom: 0 } },
-        '扫描会读最近 30 个会话里的用户消息，按规则挑出值得记的事实；每句话自己带项目和标签，不按「当前目录」过滤——桌面版的进程目录是安装目录，按它过滤会一条都扫不到。内容不会发到任何地方。')
+        '语义扫描读取本地会话日志，只把真实用户消息与助手最终答复的文本块（排除思维链、工具调用、系统提醒）分块交给 DSH 当前配置的模型提炼；对话内容会发送到该模型服务。模型归纳的决定、偏好、结论和经历经查重后进入星图，低置信条目进入收件箱；不按桌面版进程目录过滤。扫描进度持久化，可停止，未成功的分块下次会重试。')
     ),
     h('div', { className: 'ms-card' },
       h('h3', null, '分区统计'),
@@ -484,12 +587,13 @@ function Page() {
       h('div', { className: 'ms-headright' }, h(Tab, {
         value: tab,
         onChange: setTab,
-        options: [{ value: 'graph', label: '星图' }, { value: 'library', label: '记忆库' }, { value: 'recover', label: '恢复包' }, { value: 'audit', label: '审计' }, { value: 'settings', label: '设置' }],
+        options: [{ value: 'graph', label: '星图' }, { value: 'library', label: '记忆库' }, { value: 'inbox', label: '收件箱' }, { value: 'recover', label: '恢复包' }, { value: 'audit', label: '审计' }, { value: 'settings', label: '设置' }],
       }))
     ),
     h('div', { className: 'ms-body' },
       tab === 'graph' ? h(StarPage, { key: 'g' + version, toast, onChanged: bump }) : null,
       tab === 'library' ? h(LibraryPage, { key: 'l' + version, toast, onChanged: bump }) : null,
+      tab === 'inbox' ? h(InboxPage, { key: 'i' + version, toast, onChanged: bump }) : null,
       tab === 'recover' ? h(RecoverPage, { key: 'r' + version, toast, onChanged: bump }) : null,
       tab === 'audit' ? h(AuditPage, { key: 'a' + version, toast, onChanged: bump }) : null,
       tab === 'settings' ? h(SettingsPage, { key: 's' + version, toast, onChanged: bump }) : null

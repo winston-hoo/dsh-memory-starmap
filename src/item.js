@@ -14,7 +14,6 @@ export function hashOf(item) {
     item.text,
     (item.tags || []).join('|'),
     String(item.secrecy),
-    String(item.at),
     item.region,
   ].join('\u0000')
   return createHash('sha256').update(payload).digest('hex').slice(0, 32)
@@ -36,6 +35,8 @@ export function makeItem(text, {
   at = Date.now(),
   by = 'rule',
   now = Date.now(),
+  evidence = null,
+  confidence = 1,
 } = {}) {
   const g = grade || {}
   const item = {
@@ -43,6 +44,8 @@ export function makeItem(text, {
     text: String(text || '').trim(),
     region: g.region || 'knowledge',
     tags: Array.isArray(g.tags) ? g.tags : [],
+    topics: Array.isArray(g.topics) ? g.topics : (Array.isArray(g.tags) ? g.tags : []),
+    scope: g.scope || { kind: 'global', id: 'global', label: '全局', cwd: '' },
     tier: Number.isFinite(g.tier) ? g.tier : 2,
     secrecy: Number.isFinite(g.secrecy) ? g.secrecy : 1,
     importance: Number.isFinite(g.importance) ? g.importance : 0.5,
@@ -60,6 +63,9 @@ export function makeItem(text, {
     context: String(context || '').trim(),
     quote: quote || item_text_of(text),
     hits: 0,
+    pinned: false,
+    confidence: Number.isFinite(Number(confidence)) ? Number(confidence) : 1,
+    evidence: evidence || [{ kind: source, at, sessionId, turnSeq, excerpt: quote || item_text_of(text) }],
     state: 'live', // live | outdated | superseded | dormant | archived
   }
   item.stamp = {

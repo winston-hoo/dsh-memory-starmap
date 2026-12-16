@@ -11,6 +11,8 @@ import { contextOf } from './extract.js'
 import { queryTerms } from './query.js'
 import { redact } from './redact.js'
 import { packRecovery, packetView } from './recovery.js'
+import { recordUsage } from './usage.js'
+import { listCandidates, reviewCandidate } from './inbox.js'
 
 const str = (description) => ({ type: 'string', description })
 const int = (description) => ({ type: 'integer', description })
@@ -154,7 +156,8 @@ function finalScore(row, _pick, now) {
  *  出口统一脱敏：row.it 和 row.it.quote 都是展示用的副本，原文只在库里（脱敏层只管展示，不改存储）。 */
 export function recall(store, { query, limit = 8, includeSecret = false, now = Date.now(), index = null, budget = RECALL_BUDGET }) {
   const pool = store.all().filter((it) => {
-    if (it.archivedAt) return false
+    if (it.archivedAt || it.dormantAt) return false
+    if (it.reviewStatus === 'rejected' || it.reviewStatus === 'quarantined') return false
     if (!includeSecret && Number(it.secrecy) >= 3) return false
     return true
   })
@@ -211,6 +214,11 @@ export function toItemView(row) {
     at: it.at,
     region: it.region,
     secrecy: it.secrecy,
+    pinned: Boolean(it.pin || it.pinned),
+    confidence: Number.isFinite(Number(it.confidence)) ? Number(it.confidence) : 1,
+    evidence: Array.isArray(it.evidence) ? it.evidence : [],
+    topics: it.topics || [],
+    scope: it.scope || null,
     state: it.archivedAt ? 'archived' : it.dormantAt ? 'dormant' : it.supersededBy ? 'superseded' : it.invalidAt ? 'outdated' : 'live',
     supersededBy: it.supersededBy || '',
     score: Number((row.score || 0).toFixed(3)),
@@ -238,7 +246,15 @@ export function writeItem(store, { text, args = {}, cfg = {}, cwd, source = 'too
     by,
     context: String(args.context || '').trim() || contextOf(cwd, ''),
     now,
+    confidence: source === 'tool' ? 1 : Number.isFinite(Number(args.confidence)) ? Number(args.confidence) : 1,
+    evidence: Array.isArray(args.evidence) ? args.evidence : [{ kind: source === 'tool' ? 'user-direct' : 'write', at: now, sessionId: args.sessionId || '', turnSeq: args.turnSeq ?? null, excerpt: redact(body).slice(0, 160) }],
   })
+  if (Array.isArray(args.topics) && args.topics.length) {
+    item.topics = [...new Set([...args.topics.map(String), ...(item.topics || [])])].slice(0, 8)
+    item.tags = item.topics
+  }
+  if (String(args.scope || '') === 'global') item.scope = { kind: 'global', id: 'global', label: '通用' }
+  else if (args.scope && typeof args.scope === 'object' && args.scope.id) item.scope = args.scope
   // 去重：同 id / 同 hash 视为同一条，不重复入库（丢手差不该给用户两条一样的记忆）
   const hash = hashOf(item)
   const dup = store.findByHash ? store.findByHash(hash) : null
@@ -315,6 +331,7 @@ function normalizeAction(args, toolName) {
   if (toolName === 'memory_forget') return 'forget'
   const a = String(args?.action || '').trim().toLowerCase()
   if (a) return a
+  if (Array.isArray(args?.ids) && args.ids.length) return 'used'
   // 只给了 mode=wip|handoff|origin（没有 id）：那是要恢复现场，不是要归档
   if (args?.mode && ['wip', 'handoff', 'origin'].includes(String(args.mode))) return 'recover'
   if (args?.query) return 'recall'
@@ -329,10 +346,12 @@ export function registerTools(tools, { getStore, getCwd, cfg, getIndex = () => n
   const SCHEMA = {
     type: 'object',
     properties: {
-      action: { type: 'string', enum: ['write', 'recall', 'get', 'forget', 'recover', 'stats'], description: 'write 记一条 / recall 查 / get 取 / forget 休眠归档 / recover 压缩后取回现场 / stats 统计' },
+      action: { type: 'string', enum: ['write', 'recall', 'get', 'forget', 'recover', 'stats', 'used', 'resolve', 'inbox'], description: 'write 记 / recall 查 / used 标记真正被采用 / get 取 / forget 休眠归档 / recover 压缩后取回现场 / inbox 审核候选 / resolve 推翻或失效旧条目 / stats 统计' },
       text: str('要记住的事实，一句话（≤200 字）'),
       context: str('属于哪件事；留空按当前目录推断'),
       tags: { type: 'array', items: { type: 'string' }, description: '标签' },
+      topics: { type: 'array', items: { type: 'string' }, description: '语义主题（如记忆插件/LibreTV），不要填项目目录名' },
+      scope: { type: 'string', description: 'global=跨项目通用；缺省按当前项目' },
       region: { type: 'string', enum: REGIONS, description: 'person 人物 / event 经历 / knowledge 知识 / core 核心' },
       importance: num('重要度 0–1，默认 0.5'),
       secrecy: int('密级 0 公开 / 1 个人 / 2 敏感 / 3 机密'),
@@ -340,8 +359,10 @@ export function registerTools(tools, { getStore, getCwd, cfg, getIndex = () => n
       query: str('查什么：关键词或一句话'),
       id: str('记忆 id'),
       limit: int('最多几条，默认 8'),
+      ids: { type: 'array', items: { type: 'string' }, description: 'used: 本轮实际采用了哪些记忆（按 id）；只标真正用到的' },
+      status: { type: 'string', enum: ['', 'pending', 'accepted', 'rejected'], description: 'inbox: 筛选状态，缺省 pending' },
       includeSecret: { type: 'boolean', description: '含 L3 机密（默认排除）' },
-      mode: { type: 'string', enum: ['sleep', 'archive', 'wip', 'handoff', 'origin'], description: 'forget: sleep/archive；recover: wip 在做的 / handoff 约束 / origin 定论' },
+      mode: { type: 'string', enum: ['sleep', 'archive', 'wip', 'handoff', 'origin', 'outdated', 'superseded', 'rollback', 'accept', 'reject'], description: 'forget: sleep/archive；recover: wip/handoff/origin；inbox: accept/reject；resolve: outdated/superseded/rollback' },
       reason: str('为什么不用了，会写进审计'),
       restore: { type: 'boolean', description: 'true = 从休眠/归档唤醒' },
     },
@@ -352,7 +373,7 @@ export function registerTools(tools, { getStore, getCwd, cfg, getIndex = () => n
   const mainDef = {
     name: 'memory',
     description:
-      '本机长期记忆库（纯本地）。action=write 记一条事实；recall 按话题查历史偏好/决定/项目背景；get 按 id 取一条；forget 转休眠/归档（永不删除）；recover 压缩后取回现场（mode=wip|handoff|origin）；stats 看库的规模。',
+      '本机长期记忆库（纯本地）。action=write 记用户明确给出/确认的事实（含 topics/scope）；recall 只读检索；used 标记本轮真正采用/纠错的条目；get 取一条；inbox 审核自动捕获候选；resolve 标记过时/被推翻/回滚；forget 休眠归档；recover 压缩后取回现场；stats 统计。',
     parameters: SCHEMA,
     output: {
       schema: { type: 'object', additionalProperties: true, properties: { text: { type: 'string' } } },
@@ -372,24 +393,50 @@ export function registerTools(tools, { getStore, getCwd, cfg, getIndex = () => n
           index,
         })
         if (!rows.length) return { ok: true, items: [], text: `记忆库里没有和「${args?.query || ''}」相关的条目。` }
-        const today = new Date().setHours(0, 0, 0, 0)
-        for (const row of rows) {
-          const it = row.it
-          const lastDay = it.lastHit ? new Date(it.lastHit).setHours(0, 0, 0, 0) : 0
-          const next = { ...it, lastHit: Date.now(), hits: (it.hits || 0) + 1 }
-          if (lastDay !== today) next.hitDays = (it.hitDays || 0) + 1
-          if (next.dormantAt) delete next.dormantAt
-          store.save(next)
-          if (index && index.upsert) index.upsert(next)
-        }
+        // 召回只读：返回结果不等于被采用，绝不能在这里改写 hits/lastHit。
+        store.audit?.('recall', { query: String(args?.query || '').slice(0, 80), ids: rows.map((r) => r.it.id), loose })
         const lines = rows.map((row, i) => renderLine(row.it, i + 1).replace(/^(\d+\. )/, `$1${row.fallback ? '[宽松] ' : ''}`))
         const head = loose ? '（没有足够匹配的条目，以下是宽松匹配，参考价值有限）\n' : ''
         const tail = truncated ? '\n（还有更多命中，已按 4KB 预算截断；要更全就用更具体的关键词）' : ''
         return {
           ok: true,
           items: rows.map(toItemView),
-          text: `${head}相关记忆 ${rows.length} 条：\n${lines.join('\n')}${tail}`,
+          text: `${head}相关记忆 ${rows.length} 条（只是参考，未计入真实使用）：\n${lines.join('\n')}${tail}`,
         }
+      }
+
+      if (action === 'used') {
+        const ids = Array.isArray(args?.ids) ? args.ids : args?.id ? [args.id] : []
+        const updated = recordUsage(store, ids, { kind: args?.mode === 'correction' ? 'correction' : 'used', query: args?.query || '', source: 'tool' })
+        return { ok: true, updated, text: updated.length ? `已记录真实采用：${updated.join('、')}（更新 lastHit / hitDays，并唤醒休眠条目）` : '没有匹配的可用条目，未更新任何使用记录。' }
+      }
+
+      if (action === 'inbox') {
+        const mode = String(args?.mode || '').toLowerCase()
+        if (['accept', 'reject'].includes(mode)) {
+          const result = reviewCandidate(store, args?.id, mode, { reason: args?.reason || '', item: { text: args?.text || undefined, tags: args?.tags, topics: args?.topics, scope: args?.scope, region: args?.region, importance: args?.importance } })
+          return { ok: result.ok, id: args?.id, status: result.status, item: result.item, text: result.ok ? (mode === 'accept' ? `已接收候选，写入星图：${result.item?.id || ''}` : '已驳回候选，不会进入星图（原文仍在会话里）。') : result.message }
+        }
+        const status = args?.status ?? 'pending'
+        const list = listCandidates(store, status).slice(-20).reverse()
+        return {
+          ok: true, count: list.length, candidates: list.map((c) => ({ id: c.id, confidence: c.confidence, reasons: c.reasons, at: c.at, text: redact(c.item?.text || ''), sessionId: c.sessionId })),
+          text: list.length ? `待审核候选 ${list.length} 条（最近优先）：\n` + list.map((c, i) => `${i + 1}. [${c.id}] 置信度 ${c.confidence}｜${redact(c.item?.text || '')}${c.reasons?.length ? `\n   原因：${c.reasons.join('；')}` : ''}`).join('\n') + '\n用 memory action=inbox mode=accept/reject id=<候选id>；接收时可同时 text/topics/region 修正。' : '收件箱是空的。',
+        }
+      }
+
+      if (action === 'resolve') {
+        const current = store.get(args?.id)
+        if (!current) throw new Error('这条记忆不存在：' + (args?.id || ''))
+        const mode = String(args?.mode || 'outdated')
+        const next = { ...current }
+        if (mode === 'rollback') { delete next.invalidAt; delete next.invalidReason; delete next.supersededBy; next.state = 'live' }
+        else if (mode === 'superseded') { next.supersededBy = String(args?.reason || args?.correctId || args?.by || 'user'); next.state = 'superseded'; next.resolvedAt = Date.now() }
+        else { next.invalidAt = Date.now(); next.invalidReason = String(args?.reason || '用户确认不再适用').slice(0, 200); next.state = 'outdated' }
+        store.save(next)
+        store.audit('resolve', { id: next.id, mode, reason: args?.reason || '' })
+        if (Array.isArray(args?.ids)) recordUsage(store, args.ids, { kind: 'correction', query: args?.query || '', source: 'tool' })
+        return { ok: true, id: next.id, text: mode === 'rollback' ? '已恢复为有效。' : mode === 'superseded' ? '已标记为被推翻（留档，不删除）。' : '已标记为过时（留档，不删除）。' }
       }
 
       if (action === 'get') {
@@ -412,7 +459,6 @@ export function registerTools(tools, { getStore, getCwd, cfg, getIndex = () => n
           delete next.archivedAt
           restamp(next, 'model')
           store.save(next)
-          getIndex()?.upsert?.(next)
           store.audit('tool-restore', { id: next.id, reason: args?.reason || '' })
           return { ok: true, text: '已唤醒（数据本来就没动过）' }
         }
@@ -421,7 +467,6 @@ export function registerTools(tools, { getStore, getCwd, cfg, getIndex = () => n
         else next.dormantAt = Date.now()
         restamp(next, 'model')
         store.save(next)
-        getIndex()?.upsert?.(next)
         store.audit('tool-forget', { id: next.id, mode, reason: args?.reason || '' })
         return { ok: true, text: mode === 'archive' ? '已归档（数据仍在，可在面板唤醒）' : '已休眠（数据仍在，可在面板唤醒）' }
       }
@@ -451,7 +496,6 @@ export function registerTools(tools, { getStore, getCwd, cfg, getIndex = () => n
       // 生命周期：新条目如果在推翻旧结论，把旧的标成 superseded（可回滚，不删除）
       let superseded = []
       if (!duplicate) {
-        getIndex()?.upsert?.(item)
         superseded = markSuperseded(store, item)
       }
       return {
@@ -497,9 +541,10 @@ export const SYSTEM_PROMPT = [
   '',
   '你有一个纯本地的长期记忆库，跨会话保存用户的事实、偏好与结论。',
   '',
-  '- 用户说「记住 / 以后都 / 别再」或交代长期有效的约束时，用 `memory` 的 action=write 记一条（一句话，别灌整段对话）。',
+  '- 用户说「记住 / 以后都 / 别再」或确认某条结论时，用 `memory` 的 action=write 记一条（一句话，别灌整段对话）；尽量带语义 topics（如记忆插件/LibreTV）和 scope（跨项目用 global）。',
   '- 开始新任务、需要用户偏好或项目背景、用户提到「之前说过」时，先 action=recall 查一次，再决定怎么答。',
-  '- 召回结果只是参考，可能过期：标了「当时」的条目代表情形已变，标了「已被推翻」的以新条目为准。',
+  '- 召回结果只是参考、且不计使用；只把本轮确实影响判断/纠错的条目用 action=used ids=[...] 标记，被纠正的旧条目用 action=resolve mode=outdated。',
+  '- 自动捕获的模糊内容会进入收件箱：用户说「记一下/确认」时 action=inbox 查看并 accept；用户否定时 reject。',
   '- 判断某条记忆过时了，用 action=forget 转休眠/归档；**永远不要假装删除**——删除只能在面板里手动做。',
   '- 上下文刚被压缩、或接手别人做到一半的活时，用 action=recover（mode=wip 在做的 / handoff 约束 / origin 定论）把现场捞回来，别凭摘要猜。',
   '- 临时任务、命令输出、代码片段、一次性问答不进记忆库。',

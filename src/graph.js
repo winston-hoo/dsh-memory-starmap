@@ -3,9 +3,10 @@
 // 记忆中枢的星图算法：亮度、区域、建边、布局。全部是纯函数，方便单测。
 // 只读内置 memory 的条目，不保存正文，星图本身不是第二套记忆库。
 
+import { semanticTopics, scopeOf } from './classify.js'
 const DAY = 86_400_000;
 const GOLDEN = 2.399963229728653;
-export const LAYOUT_VERSION = 7;
+export const LAYOUT_VERSION = 8;
 export const FADING_ID = 'fading';
 export const FADING_LABEL = '快忘了';
 export const FADING_THRESHOLD = 0.35;
@@ -31,13 +32,16 @@ const timeOf = (value, fallback = 0) => {
 
 /** 迁移用：和内置 memory.js 当前的 tau 公式保持一致，上线当天亮度不变。 */
 export function initialStability(item) {
-  const hitDays = Math.min(10, Math.max(0, Number(item.hitDays) || 0));
+  const hitDays = Math.min(20, Math.max(0, Number(item.hitDays) || 0));
   const importance = clamp(item.importance ?? 0.5, 0, 1);
-  return 20 * (1 + hitDays) * (0.5 + importance);
+  const tier = Number(item.tier)
+  const base = { 0: 3650, 3: 180, 2: 90, 5: 45, 1: 21, 4: 7 }[tier] ?? 90
+  return Math.max(1, base * (0.6 + 1.2 * importance) * (1 + hitDays * 0.35))
 }
 
 /** 艾宾浩斯保留率 R 和显示亮度 b。 */
 export function brightness(star, item, now = Date.now()) {
+  if (item?.pinned) return 1
   // lastHit 为 0 表示「从未被召回」，回落到入库时间 at（衰减本该从入库算起）。
   const last = timeOf(star?.lastHit, 0) || timeOf(item?.lastHit, 0) || timeOf(item?.at, now);
   const age = Math.max(0, (now - last) / DAY);
@@ -180,7 +184,8 @@ const groupLabelOf = (id) => {
   if (id === ARCHIVED_ID) return ARCHIVED_LABEL;
   if (id === 'misc') return '杂项';
   if (id.startsWith(EXPERIENCE_PREFIX)) return '和人一起的经历';
-  if (id.startsWith('tag:')) return id.slice(4, 16) || '杂项';
+  if (id.startsWith('tag:')) return id.slice(4, 22) || '杂项';
+  if (id.startsWith('scope:')) return '其他';
   if (id.startsWith('person:')) return '人物';
   return '杂项';
 };
@@ -336,10 +341,33 @@ const affiliationOf = (item) => {
   if (raw) return { id: `person:${raw}`, label: name.slice(0, 12) || '人物' };
   const root = SOURCE_ROOT[item?.source];
   if (root) return { id: root.id, label: root.label };
-  const tags = tagsOf(item);
-  if (tags.length) return { id: `tag:${tags[0]}`, label: tags[0].slice(0, 12) };
-  return { id: 'misc', label: '杂项' };
+  const topics = semanticTopics(item);
+  if (topics.length) return { id: `tag:${topics[0]}`, label: topics[0].slice(0, 18), kind: 'topic', reason: `主题“${topics[0]}”` };
+  const scope = item?.scope || scopeOf(item?.cwd || '');
+  if (scope.kind === 'project') return { id: `scope:${scope.id}`, label: scope.label.slice(0, 14) + ' · 其他', fixedLabel: true, kind: 'scope', reason: `仅在作用域“${scope.label}”内相关` };
+  return { id: 'misc', label: '杂项', kind: 'scope', reason: '没有可归属的语义主题' };
 };
+
+/** 一条记忆可属于多个语义团；第一个主题是主归属，其余用于筛选与解释。 */
+export function membershipsOf(item, clusters = {}) {
+  const out = []
+  const add = (id, label, kind, reason) => {
+    if (!id || out.some((x) => x.id === id)) return
+    out.push({ id, label, kind, reason, clusterId: clusters[item.id] === id ? id : '', primary: clusters[item.id] === id })
+  }
+  if (item?.archivedAt || item?.invalidAt) { add(ARCHIVED_ID, ARCHIVED_LABEL, 'lifecycle', item.archivedAt ? '已归档' : '已过期'); return out }
+  if (item?.source === 'event') { const a = experienceAffiliationOf(item); add(a.id, a.label, 'event', '来自经历记录'); return out }
+  const about = String(item?.about || '').trim()
+  if (about) add(`person:${about}`, String(item.aboutName || about).slice(0, 12), 'person', '与这个人相关')
+  for (const topic of semanticTopics(item)) add(`tag:${topic}`, topic, 'topic', `命中主题“${topic}”`)
+  const scope = item?.scope || scopeOf(item?.cwd || '')
+  if (!out.length) {
+    if (scope.kind === 'project') add(`scope:${scope.id}`, scope.label.slice(0, 14) + ' · 其他', 'scope', `仅在作用域“${scope.label}”内相关`)
+    else add('misc', '杂项', 'scope', '没有可归属的语义主题')
+  }
+  if (!out.some((x) => x.primary)) { out[0].primary = true; out[0].clusterId = clusters[item.id] || '' }
+  return out
+}
 
 /** 增量同步时算这颗星该回哪个父团：事件按经历拆分，人物跟着人走，其余折回旧父团。 */
 const canonicalHomeOf = (item, oldId) => {
@@ -452,7 +480,7 @@ export function layoutGraph3d(items, options = {}) {
   const prevPositions = reusePositions && prev?.positions && typeof prev.positions === 'object' ? prev.positions : {};
   const prevClusters = prev?.clusters && typeof prev.clusters === 'object' ? prev.clusters : {};
   const prevChildOf = reusePositions && prev?.childOf && typeof prev.childOf === 'object' ? prev.childOf : {};
-  const incremental = prevGroups.size > 0 && Object.keys(prevClusters).length > 0;
+  const incremental = prev?.version === LAYOUT_VERSION && prevGroups.size > 0 && Object.keys(prevClusters).length > 0;
 
   // 1. 建组：首次布局按主归属建组；增量同步沿用旧星团，只给新星找归属。
   const groups = new Map();
@@ -919,6 +947,8 @@ export function layoutGraph3d(items, options = {}) {
     }
   }
 
+  const memberships = {}
+  for (const item of list) memberships[item.id] = membershipsOf(item, clusters)
   return {
     version: LAYOUT_VERSION,
     radius: round3(orbit),
@@ -947,6 +977,7 @@ export function layoutGraph3d(items, options = {}) {
     clusters,
     positions,
     childOf,
+    memberships,
     // 给模块层记录本轮位置调整量，便于日志观察自动优化有没有在动。
     settle: { applied: settleInfo.applied, maxMove: round3(settleInfo.maxMove) },
   };

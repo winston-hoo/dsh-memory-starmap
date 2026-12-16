@@ -23,7 +23,9 @@ const ORIGIN_RE = /(根因|结论|因为|导致|所以|踩坑|教训|失败|报�
 const CORE_REGION = 'core'
 
 function usable(it, includeSecret) {
-  if (!it || it.archivedAt) return false
+  if (!it || it.archivedAt || it.dormantAt || it.supersededBy || it.invalidAt) return false
+  if (it.reviewStatus === 'rejected' || it.reviewStatus === 'quarantined') return false
+  if (Number.isFinite(Number(it.confidence)) && Number(it.confidence) < 0.7 && !it.pinned && it.source !== 'manual' && it.source !== 'tool') return false
   if (!includeSecret && Number(it.secrecy) >= 3) return false
   return Boolean(String(it.text || '').trim())
 }
@@ -51,7 +53,7 @@ function score(kind, it, now) {
   const hits = Math.min(3, Number(it.hits) || 0)
   let s = imp * 2 + recency + hits * 0.3
   if (it.region === CORE_REGION) s += 3
-  if (it.pin) s += 2
+  if (it.pin || it.pinned) s += 3
   if (kindOf(text) === kind) s += 2
   if (it.supersededBy) s -= 4 // 被推翻的结论别再占位，但保留在库里
   if (it.invalidAt) s -= 1
@@ -83,7 +85,8 @@ export function packRecovery(store, { mode = 'wip', cwd = '', query = '', limit 
   // 先让真正属于这一档的条目占名额（穷尽，不受 cap 影响 —— cap 只是「补位」的上限），
   // 再按分数补位。补进来的记一笔 mismatched，出口处如实告诉调用方「这不是你要的那一类」。
   // 早先这里把 cap 也当成「本类数量上限」，结果 2 条正口条目把名额吃满，其余全算补位。
-  const picked = ranked.filter((row) => row.kind === kind)
+  const explicitKind = (row) => row.it.recovery?.type || row.it.memoryType
+  const picked = ranked.filter((row) => explicitKind(row) === kind || (!explicitKind(row) && row.kind === kind))
   for (const row of ranked) {
     if (picked.length >= cap) break
     if (row.kind !== kind) picked.push(row)
@@ -112,6 +115,7 @@ export function packRecovery(store, { mode = 'wip', cwd = '', query = '', limit 
     return { mode: kind, rows: [], text: '记忆库里还没有可打包的现场。', chars: 0, dropped: 0, mismatched: 0 }
   }
   lines.push('（要继续的话，按上面的原话 recall，或 memory action=recall 查相关条目。）')
+  lines.push('（以上为参考原话，未计入真实使用；实际采用哪条，用 memory action=used 标记。）')
   const text = lines.join('\n')
   return { mode: kind, rows: kept.map((r) => r.it), text, chars: text.length, dropped, mismatched }
 }
@@ -130,7 +134,9 @@ export function packetView(packet) {
       context: it.context || '',
       region: it.region,
       at: it.at,
-      pinned: Boolean(it.pin),
+      pinned: Boolean(it.pin || it.pinned),
+      kind: it.recovery?.type || it.memoryType || kindOf(it.text) || 'fact',
+      evidence: Array.isArray(it.evidence) ? it.evidence : [],
     })),
   }
 }
