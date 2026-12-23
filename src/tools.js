@@ -1,18 +1,20 @@
 // 交给模型的记忆工具。收敛成一个 `memory`，旧名（memory_write/recall/forget）继续可用。
 //
 // 检索：BM25（倒排索引）→ 时间衰减 → 结果预算。三条硬规矩：
-//   1) 宁可少给，不给错的：弱匹配门槛没过就不进榜，一条强命中都没有才宽松兜底
+//   1) 宁可少给，不给错的：弱匹配门槛没过就不进榜；宽松兜底默认关闭，只有调用方显式 allowLoose 才给
 //   2) L3 机密默认不出库
 //   3) 每条结果都带出处（哪个项目/哪次会话/什么时候），因为「谁在什么情况下说的」比话本身重要
 import { classify } from './classify.js'
 import { makeItem, restamp, hashOf } from './item.js'
-import { brightness, initialStability } from './graph.js'
+import { initialStability } from './graph.js'
 import { contextOf } from './extract.js'
 import { queryTerms } from './query.js'
 import { redact } from './redact.js'
 import { packRecovery, packetView } from './recovery.js'
 import { recordUsage } from './usage.js'
 import { listCandidates, reviewCandidate } from './inbox.js'
+import { deriveFloor, FLOOR_NAMES, promptEligible } from './floor.js'
+import { hotIdSet, HOT_BOOST } from './hot.js'
 
 const str = (description) => ({ type: 'string', description })
 const int = (description) => ({ type: 'integer', description })
@@ -139,14 +141,12 @@ export function rank(pool, query, now = Date.now(), { index = null, minCoverage 
 
 function finalScore(row, _pick, now) {
   const it = row.it
-  const S = Number(it.S) > 0 ? Number(it.S) : initialStability(it)
-  const b = brightness({ S, lastHit: it.lastHit }, it, now)
   const imp = Number(it.importance) || 0.5
-  row.b = b
   // 相关性占大头；重要度高的更该被想起（用户自己标了「重要」）。
   // 子串兜底没有 BM25 分，用 cov 顶 rel 但压一档，保证排在过门槛的后面。
+  // 不再用 hits/亮度加权：命中数不代表有用，没被真实采用过的记忆不该因此排前面。
   const rel = row.fallback ? Math.min(0.45, (row.cov || 0) * 0.5) : row.rel
-  let score = rel * 0.62 + (row.cov || 0) * 0.16 + b * 0.09 + imp * 0.08 + (it.invalidAt ? 0 : 0.05)
+  let score = rel * 0.70 + (row.cov || 0) * 0.18 + imp * 0.07 + (it.invalidAt ? 0 : 0.05)
   if (it.invalidAt) score *= OUTDATED_FACTOR
   score *= decay(it, now)
   return score
@@ -154,23 +154,41 @@ function finalScore(row, _pick, now) {
 
 /** 检索 + 预算裁剪。返回 { rows, loose, truncated, terms }。
  *  出口统一脱敏：row.it 和 row.it.quote 都是展示用的副本，原文只在库里（脱敏层只管展示，不改存储）。 */
-export function recall(store, { query, limit = 8, includeSecret = false, now = Date.now(), index = null, budget = RECALL_BUDGET }) {
-  const pool = store.all().filter((it) => {
+export function recall(store, { query, limit = 5, includeSecret = false, now = Date.now(), index = null, budget = RECALL_BUDGET, allowLoose = false, dive = false, cwd = '', sessionId = '' }) {
+  const visible = (it) => {
     if (it.archivedAt || it.dormantAt) return false
     if (it.reviewStatus === 'rejected' || it.reviewStatus === 'quarantined') return false
     if (!includeSecret && Number(it.secrecy) >= 3) return false
     return true
-  })
-  const cap = Math.max(1, Math.min(30, Number(limit) || 8))
+  }
+  const all = store.all()
+  // 默认只查可信层（锚点 / 已确认的书房 / 当前会话或项目的未过期情境）；
+  // dive:true 才下潜到储藏室（未复核、过期、低值、被推翻），结果只作线索。
+  const pool = dive
+    ? all.filter((it) => visible(it) && deriveFloor(it) === 'basement' && !it.supersededBy && !it.invalidAt)
+    : all.filter((it) => visible(it) && promptEligible(it, { now, cwd, sessionId }))
+  const cap = Math.max(1, Math.min(30, Number(limit) || 5))
   let { rows, terms } = rank(pool, query, now, { index })
-  let loose = false
-  if (!rows.length) {
-    // 一条都没过门槛：走子串兜底（标注为宽松匹配，模型自己决定信不信）
+  // 七日热层：锚点/近 7 天显式采用的书房知识/当前项目情景条目优先装入（轻微加成，不改可信度判定）。
+  if (!dive && rows.length) {
+    const hot = hotIdSet(store, { now, cwd, sessionId })
+    if (hot.size) {
+      for (const row of rows) {
+        if (!hot.has(String(row.it.id))) continue
+        row.hot = true
+        row.score = Math.min(1.2, (Number(row.score) || 0) + HOT_BOOST)
+      }
+      rows.sort((a, b) => b.score - a.score || (b.cov || 0) - (a.cov || 0))
+    }
+  }
+  // 宽松兜底默认关闭：没有足够匹配就返回空，不拿沾边噪声凑数。
+  if (!allowLoose) rows = rows.filter((r) => !r.fallback)
+  if (!rows.length && allowLoose) {
+    // 调用方显式允许：一条都没过门槛时走子串兜底（逐条标 [宽松匹配]，模型自己决定信不信）
     rows = rank(pool, String(query || ''), now, { index: null }).rows
-    loose = rows.length > 0
-  } else if (rows.length < cap) {
+  } else if (allowLoose && rows.length < cap) {
     // 过了门槛但不够数：只有「真的沾了词」的条目才补，纯 bigram 噪声不补。
-    // 补进来的排在后面、打 [宽松] 标记，模型自己决定信不信。
+    // 补进来的排在后面、打 [宽松匹配] 标记，模型自己决定信不信。
     const seen = new Set(rows.map((r) => String(r.it.id)))
     const minCov = terms.length ? 1 / terms.length : FALLBACK_MIN
     const extra = rank(pool, String(query || ''), now, { index: null }).rows
@@ -189,7 +207,7 @@ export function recall(store, { query, limit = 8, includeSecret = false, now = D
     kept.push(row)
     used += cost
   }
-  return { rows: kept.map((row) => ({ ...row, it: { ...row.it, text: redact(row.it.text), quote: row.it.quote ? redact(row.it.quote) : row.it.quote } })), loose: kept.some((r) => r.fallback), truncated, terms, used }
+  return { rows: kept.map((row) => ({ ...row, dive: Boolean(dive), it: { ...row.it, text: redact(row.it.text), quote: row.it.quote ? redact(row.it.quote) : row.it.quote } })), loose: kept.some((r) => r.fallback), truncated, terms, used, dive: Boolean(dive) }
 }
 
 /** 单条记忆的展示行。出处必须带，日期必须 UTC 日粒度，机型/敏感值脱敏。 */
@@ -207,6 +225,7 @@ export function renderLine(it, index, now = Date.now()) {
 /** 检索结果 → 结构化条目（给面板/客户端用，不含渲染文本）。 */
 export function toItemView(row) {
   const it = row.it
+  const floor = deriveFloor(it)
   return {
     id: it.id,
     text: redact(it.text),
@@ -215,6 +234,10 @@ export function toItemView(row) {
     region: it.region,
     secrecy: it.secrecy,
     pinned: Boolean(it.pin || it.pinned),
+    floor,
+    floorName: FLOOR_NAMES[floor] || floor,
+    dive: Boolean(row.dive),
+    hot: Boolean(row.hot),
     confidence: Number.isFinite(Number(it.confidence)) ? Number(it.confidence) : 1,
     evidence: Array.isArray(it.evidence) ? it.evidence : [],
     topics: it.topics || [],
@@ -340,17 +363,17 @@ function normalizeAction(args, toolName) {
   return 'write'
 }
 
-export function registerTools(tools, { getStore, getCwd, cfg, getIndex = () => null }) {
+export function registerTools(tools, { getStore, getCwd, cfg, getIndex = () => null, getSessionId = () => '' }) {
   const offs = []
 
   const SCHEMA = {
     type: 'object',
     properties: {
-      action: { type: 'string', enum: ['write', 'recall', 'get', 'forget', 'recover', 'stats', 'used', 'resolve', 'inbox'], description: 'write 记 / recall 查 / used 标记真正被采用 / get 取 / forget 休眠归档 / recover 压缩后取回现场 / inbox 审核候选 / resolve 推翻或失效旧条目 / stats 统计' },
+      action: { type: 'string', enum: ['write', 'recall', 'get', 'forget', 'recover', 'stats', 'used', 'resolve', 'inbox'], description: 'write 记 / recall 查 / used 标采用 / get 取 / forget 休眠归档 / recover 取现场 / inbox 审候选 / resolve 标失效 / stats 统计' },
       text: str('要记住的事实，一句话（≤200 字）'),
       context: str('属于哪件事；留空按当前目录推断'),
       tags: { type: 'array', items: { type: 'string' }, description: '标签' },
-      topics: { type: 'array', items: { type: 'string' }, description: '语义主题（如记忆插件/LibreTV），不要填项目目录名' },
+      topics: { type: 'array', items: { type: 'string' }, description: '语义主题，不要填项目目录名' },
       scope: { type: 'string', description: 'global=跨项目通用；缺省按当前项目' },
       region: { type: 'string', enum: REGIONS, description: 'person 人物 / event 经历 / knowledge 知识 / core 核心' },
       importance: num('重要度 0–1，默认 0.5'),
@@ -358,8 +381,11 @@ export function registerTools(tools, { getStore, getCwd, cfg, getIndex = () => n
       tier: { type: 'string', enum: ['永久', '重要', '一般', '小事', '琐碎', '短暂'], description: '保留期' },
       query: str('查什么：关键词或一句话'),
       id: str('记忆 id'),
-      limit: int('最多几条，默认 8'),
+      limit: int('最多几条，默认 5'),
+      allowLoose: { type: 'boolean', description: 'recall: 宽松兜底（默认 false，仅作低可信线索）' },
+      dive: { type: 'boolean', description: 'recall: 下潜储藏室搜底层旧料（仅供参考），默认 false' },
       ids: { type: 'array', items: { type: 'string' }, description: 'used: 本轮实际采用了哪些记忆（按 id）；只标真正用到的' },
+      opId: str('used: 幂等键，同一 opId 只计一次'),
       status: { type: 'string', enum: ['', 'pending', 'accepted', 'rejected'], description: 'inbox: 筛选状态，缺省 pending' },
       includeSecret: { type: 'boolean', description: '含 L3 机密（默认排除）' },
       mode: { type: 'string', enum: ['sleep', 'archive', 'wip', 'handoff', 'origin', 'outdated', 'superseded', 'rollback', 'accept', 'reject'], description: 'forget: sleep/archive；recover: wip/handoff/origin；inbox: accept/reject；resolve: outdated/superseded/rollback' },
@@ -373,7 +399,7 @@ export function registerTools(tools, { getStore, getCwd, cfg, getIndex = () => n
   const mainDef = {
     name: 'memory',
     description:
-      '本机长期记忆库（纯本地）。action=write 记用户明确给出/确认的事实（含 topics/scope）；recall 只读检索；used 标记本轮真正采用/纠错的条目；get 取一条；inbox 审核自动捕获候选；resolve 标记过时/被推翻/回滚；forget 休眠归档；recover 压缩后取回现场；stats 统计。',
+      '本机长期记忆库（纯本地，默认不自动记）。action=write 只记用户明确给出/确认的事实（含 topics/scope）；recall 按需只读检索（默认最多 5 条，只查可信层：锚点/已确认的书房/当前会话或项目的情境；底层需 dive:true 且仅供参考；宽松兜底需 allowLoose）；used 标记本轮真正采用/纠错的条目；get 取一条；inbox 查看待审候选；resolve 标记过时/被推翻/回滚；forget 休眠归档；recover 压缩后取回现场；stats 统计。',
     parameters: SCHEMA,
     output: {
       schema: { type: 'object', additionalProperties: true, properties: { text: { type: 'string' } } },
@@ -383,20 +409,34 @@ export function registerTools(tools, { getStore, getCwd, cfg, getIndex = () => n
       const action = normalizeAction(args, '')
       const store = getStore()
       const cwd = getCwd()
+      const sessionId = (() => { try { return String(getSessionId() || '') } catch { return '' } })()
 
       if (action === 'recall') {
         const index = getIndex()
-        const { rows, loose, truncated } = recall(store, {
+        const { rows, loose, truncated, dive } = recall(store, {
           query: args?.query,
-          limit: Number(args?.limit) || 8,
+          limit: Number(args?.limit) || 5,
           includeSecret: args?.includeSecret === true,
           index,
+          allowLoose: args?.allowLoose === true,
+          dive: args?.dive === true,
+          cwd,
+          sessionId,
         })
-        if (!rows.length) return { ok: true, items: [], text: `记忆库里没有和「${args?.query || ''}」相关的条目。` }
+        if (!rows.length) {
+          return {
+            ok: true, items: [],
+            text: dive
+              ? `储藏室（底层）里没有和「${args?.query || ''}」足够匹配的条目（可换关键词，或不用 dive 查可信层）。`
+              : `记忆库里没有和「${args?.query || ''}」足够匹配的可信条目（可换更具体的关键词；底层线索需显式 dive:true，宽松线索需显式 allowLoose）。`,
+          }
+        }
         // 召回只读：返回结果不等于被采用，绝不能在这里改写 hits/lastHit。
-        store.audit?.('recall', { query: String(args?.query || '').slice(0, 80), ids: rows.map((r) => r.it.id), loose })
-        const lines = rows.map((row, i) => renderLine(row.it, i + 1).replace(/^(\d+\. )/, `$1${row.fallback ? '[宽松] ' : ''}`))
-        const head = loose ? '（没有足够匹配的条目，以下是宽松匹配，参考价值有限）\n' : ''
+        store.audit?.('recall', { query: String(args?.query || '').slice(0, 80), ids: rows.map((r) => r.it.id), loose, dive })
+        const lines = rows.map((row, i) => renderLine(row.it, i + 1).replace(/^(\d+\. )/, `$1${row.dive ? '[底层·仅供参考] ' : ''}${row.fallback ? '[宽松匹配] ' : ''}`))
+        const head = dive
+          ? '（以下为储藏室底层条目，未复核/过期/低值的旧料，仅作线索，可信度低，不要当结论用）\n'
+          : loose ? '（含 [宽松匹配] 条目：匹配不足，仅作线索，可信度低，不要当结论用）\n' : ''
         const tail = truncated ? '\n（还有更多命中，已按 4KB 预算截断；要更全就用更具体的关键词）' : ''
         return {
           ok: true,
@@ -407,15 +447,15 @@ export function registerTools(tools, { getStore, getCwd, cfg, getIndex = () => n
 
       if (action === 'used') {
         const ids = Array.isArray(args?.ids) ? args.ids : args?.id ? [args.id] : []
-        const updated = recordUsage(store, ids, { kind: args?.mode === 'correction' ? 'correction' : 'used', query: args?.query || '', source: 'tool' })
-        return { ok: true, updated, text: updated.length ? `已记录真实采用：${updated.join('、')}（更新 lastHit / hitDays，并唤醒休眠条目）` : '没有匹配的可用条目，未更新任何使用记录。' }
+        const updated = recordUsage(store, ids, { kind: args?.mode === 'correction' ? 'correction' : 'used', query: args?.query || '', source: 'tool', sessionId, opId: args?.opId || '' })
+        return { ok: true, updated, text: updated.length ? `已记录真实采用：${updated.join('、')}（更新 lastAdoptedAt / adoptionCount，并唤醒休眠/冷却条目）` : '没有新记录的条目（不存在、已归档，或同一 opId 已记录过）。' }
       }
 
       if (action === 'inbox') {
         const mode = String(args?.mode || '').toLowerCase()
         if (['accept', 'reject'].includes(mode)) {
           const result = reviewCandidate(store, args?.id, mode, { reason: args?.reason || '', item: { text: args?.text || undefined, tags: args?.tags, topics: args?.topics, scope: args?.scope, region: args?.region, importance: args?.importance } })
-          return { ok: result.ok, id: args?.id, status: result.status, item: result.item, text: result.ok ? (mode === 'accept' ? `已接收候选，写入星图：${result.item?.id || ''}` : '已驳回候选，不会进入星图（原文仍在会话里）。') : result.message }
+          return { ok: result.ok, id: args?.id, status: result.status, item: result.item, text: result.ok ? (mode === 'accept' ? `已接收候选，落层「${FLOOR_NAMES[deriveFloor(result.item)] || ''}」：${result.item?.id || ''}` : '已驳回候选，默认召回与提示词都不再返回（原文仍在会话里）。') : result.message }
         }
         const status = args?.status ?? 'pending'
         const list = listCandidates(store, status).slice(-20).reverse()
@@ -445,7 +485,7 @@ export function registerTools(tools, { getStore, getCwd, cfg, getIndex = () => n
         return {
           ok: true,
           items: [toItemView({ it, score: 1, cov: 1 })],
-          text: renderLine(it, 0) + `\nid: ${it.id}\n分区: ${it.region}　密级: L${it.secrecy}　保留期: ${TIER_NAMES[it.tier] || '一般'}　重要度: ${it.importance}` +
+          text: renderLine(it, 0) + `\nid: ${it.id}\n分区: ${it.region}　密级: L${it.secrecy}　保留期: ${TIER_NAMES[it.tier] || '一般'}　重要度: ${it.importance}　楼层: ${FLOOR_NAMES[deriveFloor(it)] || deriveFloor(it)}` +
             (it.revisions?.length ? `\n修订 ${it.revisions.length} 次，最近一次: ${it.revisions.at(-1).field} → ${it.revisions.at(-1).to}` : ''),
         }
       }
@@ -473,9 +513,10 @@ export function registerTools(tools, { getStore, getCwd, cfg, getIndex = () => n
 
       if (action === 'stats') {
         const s = store.stats(Date.now())
+        const fl = s.byFloor || {}
         return {
           ok: true,
-          text: `记忆库 ${s.total} 条：活跃 ${s.live}，休眠 ${s.dormant}，过时 ${s.outdated}，归档 ${s.archived}；永久 ${s.permanent}；覆盖 ${s.sessions} 次会话。`,
+          text: `记忆库 ${s.total} 条：活跃 ${s.live}，休眠 ${s.dormant}，过时 ${s.outdated}，归档 ${s.archived}；永久 ${s.permanent}；覆盖 ${s.sessions} 次会话。楼层：殿堂 ${fl.anchor || 0}，书房 ${fl.knowledge || 0}，客厅 ${fl.contextual || 0}，储藏室 ${fl.basement || 0}。`,
         }
       }
 
@@ -539,13 +580,15 @@ export function registerTools(tools, { getStore, getCwd, cfg, getIndex = () => n
 export const SYSTEM_PROMPT = [
   '## 长期记忆（memory-starmap）',
   '',
-  '你有一个纯本地的长期记忆库，跨会话保存用户的事实、偏好与结论。',
+  '你有一个纯本地、跨会话的长期记忆库。默认不会自动记，也不自动整理。',
   '',
-  '- 用户说「记住 / 以后都 / 别再」或确认某条结论时，用 `memory` 的 action=write 记一条（一句话，别灌整段对话）；尽量带语义 topics（如记忆插件/LibreTV）和 scope（跨项目用 global）。',
-  '- 开始新任务、需要用户偏好或项目背景、用户提到「之前说过」时，先 action=recall 查一次，再决定怎么答。',
-  '- 召回结果只是参考、且不计使用；只把本轮确实影响判断/纠错的条目用 action=used ids=[...] 标记，被纠正的旧条目用 action=resolve mode=outdated。',
-  '- 自动捕获的模糊内容会进入收件箱：用户说「记一下/确认」时 action=inbox 查看并 accept；用户否定时 reject。',
+  '- 只在用户明确说「记住/以后都/别再」或确认某条结论时，用 `memory` action=write 记一条（一句话）；带 topics 与 scope（跨项目用 global）。用户没要求就不自动记。',
+  '- 需要用户偏好、项目背景，或用户提到「之前说过」时，用 action=recall 查一次；召回只是参考，不是事实，和用户当前说法冲突时以当前为准。',
+  '- 只把本轮真正影响判断/纠错的召回条目用 action=used ids=[...] 标记；被纠正的旧条目用 action=resolve mode=outdated。',
+  '- recall 默认只返回可信层（锚点/已确认的书房/当前会话或项目情境）；底层不在默认结果里，找线索才传 dive:true，标 [底层·仅供参考] 的只当线索。',
+  '- 标了 [宽松匹配] 的召回条目只是低可信线索，不要当结论用。',
+  '- 用户让你查看或审核待审候选时，用 action=inbox 查看并 accept/reject。',
   '- 判断某条记忆过时了，用 action=forget 转休眠/归档；**永远不要假装删除**——删除只能在面板里手动做。',
-  '- 上下文刚被压缩、或接手别人做到一半的活时，用 action=recover（mode=wip 在做的 / handoff 约束 / origin 定论）把现场捞回来，别凭摘要猜。',
+  '- 上下文被压缩或接手半截活时，用 action=recover（wip 在做/handoff 约束/origin 定论）捞回现场，别凭摘要猜。',
   '- 临时任务、命令输出、代码片段、一次性问答不进记忆库。',
 ].join('\n')

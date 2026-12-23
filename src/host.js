@@ -10,12 +10,16 @@ import { mergeInto } from './dedup.js'
 import { loadRuntimeConfig, saveRuntimeConfig, CONFIG_FILE } from './config.js'
 import { createAutoCapture } from './autocapture.js'
 import { createSweeper } from './sweep.js'
+import { createOrganizer } from './organize.js'
 import { packRecovery, packetView } from './recovery.js'
 import { listCandidates, reviewCandidate, inboxCount } from './inbox.js'
-import { recordUsage } from './usage.js'
+import { recordUsage, usageOverview } from './usage.js'
+import { saveHotIndex, hotIdSet } from './hot.js'
+import { coolingReport, applyCooling, restoreCooling, isOptIn } from './cooling.js'
 import { redact } from './redact.js'
 import { createLlmExtractor } from './llm.js'
 import { createDistiller } from './distill.js'
+import { deriveFloor, FLOORS, FLOOR_NAMES, floorAccess, isFloor } from './floor.js'
 
 export const name = 'memory-starmap'
 export const inject = ['webServer']
@@ -137,8 +141,10 @@ function buildGraph(store, now = Date.now()) {
   const positions = out.positions || {}
   const clusters = out.clusters || {}
   const childOf = out.childOf || {}
+  const hotSet = hotIdSet(store, { now })
   const stars = items.map((it) => {
     const p = positions[it.id] || { x: 0, y: 0, z: 0 }
+    const floor = deriveFloor(it)
     return {
       id: it.id,
       text: visibleText(it),
@@ -149,9 +155,19 @@ function buildGraph(store, now = Date.now()) {
       topics: it.topics || [],
       scope: it.scope || null,
       pinned: Boolean(it.pin || it.pinned),
+      floor,
+      floorName: FLOOR_NAMES[floor] || floor,
+      promptEligible: floorAccess(it, { now, cwd: it.cwd, sessionId: it.sessionId }).ok,
+      hot: hotSet.has(it.id),
+      cold: Boolean(it.coldAt),
+      coldReason: it.coldReason || '',
+      optIn: isOptIn(it),
+      adoptionCount: Number(it.adoptionCount) || 0,
+      lastAdoptedAt: Number(it.lastAdoptedAt) || 0,
       confidence: Number.isFinite(Number(it.confidence)) ? Number(it.confidence) : 1,
       evidence: Array.isArray(it.evidence) ? it.evidence.map((e) => ({ kind: e.kind, at: e.at || 0, sessionId: e.sessionId || '', turnSeq: e.turnSeq ?? null, excerpt: redact(e.excerpt || '') })) : [],
       tier: it.tier,
+      reviewStatus: it.reviewStatus || '',
       importance: Number(it.importance) || 0.5,
       at: it.at,
       lastHit: it.lastHit,
@@ -182,6 +198,7 @@ function buildGraph(store, now = Date.now()) {
     dim: stars.filter((s) => (s.brightness || 0) < 0.35).length,
     groups: (out.groups || []).length,
     edges: edges.length,
+    byFloor: stars.reduce((m, s) => { m[s.floor] = (m[s.floor] || 0) + 1; return m }, {}),
     lastWriteAt: raw.reduce((m, it) => Math.max(m, it.stamp?.at || it.at || 0), 0),
   }
 
@@ -222,6 +239,26 @@ function addItem(store, text, extra = {}, cfg = {}) {
 
 /** 入库前先查重：同义句只提升保留期，不新增第二条。（实现见 src/dedup.js） */
 
+// ---------------- 可撤销操作的快照（P4） ----------------
+
+/** 只有这些「层级 / 状态 / 确认」字段参与撤销；正文、标签等编辑不在此列。 */
+const UNDO_KEYS = ['floor', 'floorSetBy', 'floorReason', 'floorChangedAt', 'pinned', 'reviewStatus', 'reviewedAt', 'dormantAt', 'archivedAt', 'invalidAt', 'invalidReason', 'supersededBy', 'coldAt']
+
+function undoSnapshot(item) {
+  const snap = {}
+  for (const k of UNDO_KEYS) if (item[k] !== undefined) snap[k] = item[k]
+  return snap
+}
+
+function applyUndoSnapshot(item, prev) {
+  const snap = prev && typeof prev === 'object' ? prev : {}
+  for (const k of UNDO_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(snap, k)) item[k] = snap[k]
+    else delete item[k]
+  }
+  return item
+}
+
 // ---------------- 插件入口 ----------------
 
 export function apply(ctx, config = {}) {
@@ -230,7 +267,7 @@ export function apply(ctx, config = {}) {
     backfillLimit: 0,
     defaultSecrecy: 1,
     cloudExtract: false,
-    sweepEnabled: true,
+    sweepEnabled: false,
     dormantDays: 60,
     archiveDays: 180,
     // LLM 语义抽取：默认跟随 DSH 当前会话模型，以下均为可调项。
@@ -244,6 +281,8 @@ export function apply(ctx, config = {}) {
     llmTimeoutMs: 120000,
     llmMaxRetries: 2,
     llmPreviewChunks: 1,
+    organizeBatchSize: 20,
+    organizeMinConfidence: 0.7,
     ...(config || {}),
     ...loadRuntimeConfig(),
   }
@@ -264,16 +303,17 @@ export function apply(ctx, config = {}) {
     onCaptured: () => { try { getStore().setJson('layout', null) } catch {} },
   })
 
-  // M8 自动整理：每 6 小时跑一次三级迁移（休眠 / 归档），永不删除
-  const sweeper = cfg.sweepEnabled === false
-    ? { run: () => ({ scanned: 0, slept: 0, archived: 0 }), stats: () => ({ enabled: false, runs: 0 }), dispose: () => {} }
-    : createSweeper({
-      getStore,
-      cfg,
-      log: (message) => log(message),
-    })
+  // M8 规则整理：定时器只做休眠/归档与增量排队，不调用模型；开关在每次 tick 时动态读取 cfg。
+  const sweeper = createSweeper({
+    getStore,
+    cfg,
+    log: (message) => log(message),
+  })
+  // 语义整理只在面板手动「现在整理」时启动，处理 sweeper 留下的增量队列。
+  const organizer = createOrganizer({ getStore, getConfig: () => cfg, extractor, log })
   ctx.effect(() => () => {
     try { distiller.cancel() } catch {}
+    try { organizer.dispose() } catch {}
     try { sweeper.dispose() } catch {}
   }, 'memory-starmap: timers')
 
@@ -294,6 +334,12 @@ export function apply(ctx, config = {}) {
       cfg,
       // 索引由 store 全权维护；这里只把它交给检索入口，保证运行时真的走 BM25。
       getIndex: () => getStore().index,
+      getSessionId: () => {
+        try {
+          const q = queryService(ctx)
+          return q?.current?.id || q?.current?.sessionId || q?.currentSessionId || ''
+        } catch { return '' }
+      },
     }), 'memory-starmap: tools')
   }
 
@@ -334,6 +380,7 @@ export function apply(ctx, config = {}) {
       auto: autoCapture.stats(),
       llm: extractor.describe(),
       scan: distiller.status(),
+      organize: organizer.status(),
       inbox: inboxCount(s),
       sweep: sweeper.stats(),
       configFile: CONFIG_FILE,
@@ -365,13 +412,19 @@ export function apply(ctx, config = {}) {
     if (Number.isFinite(Number(body.llmTimeoutMs))) patch.llmTimeoutMs = Math.max(5000, Math.min(600000, Math.floor(Number(body.llmTimeoutMs))))
     if (Number.isFinite(Number(body.llmMaxRetries))) patch.llmMaxRetries = Math.max(0, Math.min(5, Math.floor(Number(body.llmMaxRetries))))
     if (Number.isFinite(Number(body.llmPreviewChunks))) patch.llmPreviewChunks = Math.max(1, Math.min(20, Math.floor(Number(body.llmPreviewChunks))))
+    if (Number.isFinite(Number(body.organizeBatchSize))) patch.organizeBatchSize = Math.max(1, Math.min(50, Math.floor(Number(body.organizeBatchSize))))
+    if (Number.isFinite(Number(body.organizeMinConfidence))) patch.organizeMinConfidence = Math.max(0, Math.min(1, Number(body.organizeMinConfidence)))
     if (!Object.keys(patch).length) return { ok: false, message: '没有要改的配置' }
     const next = saveRuntimeConfig(patch)
     Object.assign(cfg, next)
+    try { sweeper.sync?.() } catch {}
     try { getStore().audit('config', patch) } catch {}
+    const changed = []
+    if (patch.autoCapture !== undefined) changed.push(patch.autoCapture ? '已打开自动记' : '已关闭自动记')
+    if (patch.sweepEnabled !== undefined) changed.push(patch.sweepEnabled ? '已打开自动整理' : '已关闭自动整理')
     return {
       ok: true,
-      message: patch.autoCapture === undefined ? '配置已保存' : (patch.autoCapture ? '已打开自动记' : '已关闭自动记'),
+      message: changed.length ? changed.join('；') : '配置已保存',
       config: {
         autoCapture: cfg.autoCapture,
         backfillLimit: cfg.backfillLimit,
@@ -390,28 +443,42 @@ export function apply(ctx, config = {}) {
         llmTimeoutMs: cfg.llmTimeoutMs,
         llmMaxRetries: cfg.llmMaxRetries,
         llmPreviewChunks: cfg.llmPreviewChunks,
+        organizeBatchSize: cfg.organizeBatchSize,
+        organizeMinConfidence: cfg.organizeMinConfidence,
       },
       file: CONFIG_FILE,
     }
   })
 
-  // M8 立即整理一次（面板「现在整理」按钮）
+  // 手动「现在整理」：先跑规则得到最新增量，再交给模型只处理这批增量（后台逐批执行）。
   route('/sweep', async (req) => {
     const body = await readBody(req)
-    const result = sweeper.run(Date.now())
+    const now = Date.now()
+    const result = sweeper.run(now)
     const s = getStore()
+    if (body.rulesOnly === true) {
+      return {
+        ok: true, started: false, running: false, message: `规则预处理完成：休眠 ${result.slept}，归档 ${result.archived}，新增待整理 ${result.queued}，更新待整理 ${result.updated}，队列共 ${result.pending}`,
+        ...result, stats: s.stats(), sweep: sweeper.stats(), organize: organizer.status(),
+      }
+    }
+    const started = organizer.begin({ now })
+    const ruleText = `规则预处理：休眠 ${result.slept}，归档 ${result.archived}，新增待整理 ${result.queued}，更新 ${result.updated}，队列 ${result.pending} 条`
     return {
-      ok: true,
-      message: body.verbose
-        ? `看完 ${result.scanned} 条：休眠 ${result.slept}，归档 ${result.archived}`
-        : (result.slept || result.archived
-          ? `休眠 ${result.slept} 条，归档 ${result.archived} 条`
-          : `看完 ${result.scanned} 条，没有需要整理的`),
+      ok: started.ok !== false,
+      started: started.started,
+      running: started.running,
+      message: body.verbose ? `${ruleText}；${started.message}` : started.message,
       ...result,
       stats: s.stats(),
       sweep: sweeper.stats(),
+      job: organizer.status(),
+      organize: organizer.status(),
     }
   })
+
+  route('/sweep/status', async () => ({ ok: true, job: organizer.status(), sweep: sweeper.stats() }))
+  route('/sweep/cancel', async () => organizer.cancel())
 
   route('/library', async (req) => {
     const q = queryOf(req)
@@ -423,11 +490,12 @@ export function apply(ctx, config = {}) {
       region: q.get('region') || '',
       secrecy: q.get('secrecy') ?? '',
       state: q.get('state') || '',
+      floor: q.get('floor') || '',
     })
     return {
       ok: true,
       ...page,
-      list: page.list.map((it) => ({ ...it, text: visibleText(it), masked: Number(it.secrecy) >= 3 })),
+      list: page.list.map((it) => { const floor = deriveFloor(it); return { ...it, floor, floorName: FLOOR_NAMES[floor] || floor, text: visibleText(it), masked: Number(it.secrecy) >= 3 } }),
     }
   })
 
@@ -437,7 +505,7 @@ export function apply(ctx, config = {}) {
     const id = queryOf(req).get('id') || ''
     const it = id ? getStore().get(id) : null
     if (!it) return { ok: false, message: '这条记忆不在了' }
-    return { ok: true, item: { ...it, text: visibleText(it), masked: Number(it.secrecy) >= 3 } }
+    return { ok: true, item: { ...it, floor: deriveFloor(it), floorName: FLOOR_NAMES[deriveFloor(it)] || '', text: visibleText(it), masked: Number(it.secrecy) >= 3 } }
   })
 
   route('/reveal', async (req) => {
@@ -497,6 +565,7 @@ export function apply(ctx, config = {}) {
     const current = s.get(body.id)
     if (!current) return { ok: false, message: '这条记忆不在了' }
     const patch = body.patch || {}
+    const before = undoSnapshot(current)
     const next = { ...current }
     for (const key of ['text', 'region', 'tier', 'secrecy', 'importance']) {
       if (patch[key] !== undefined) revise(next, key, key === 'text' ? String(patch[key]).trim() : Number(patch[key]), 'user')
@@ -508,6 +577,21 @@ export function apply(ctx, config = {}) {
       next.topics = tags
     }
     if (patch.pinned !== undefined || patch.pin !== undefined) next.pinned = Boolean(patch.pinned ?? patch.pin)
+    let floorChanged = null
+    if (patch.floor !== undefined) {
+      const to = String(patch.floor || '')
+      if (!isFloor(to)) return { ok: false, message: '未知楼层：' + to }
+      const from = deriveFloor(current)
+      if (to !== from) {
+        revise(next, 'floor', to, 'user')
+        next.floor = to
+        next.floorSetBy = 'user'
+        const up = FLOORS.indexOf(to) < FLOORS.indexOf(from)
+        next.floorReason = `用户手动${up ? '提' : '降'}层（${FLOOR_NAMES[from] || from} → ${FLOOR_NAMES[to] || to}）`
+        next.floorChangedAt = Date.now()
+        floorChanged = { from, to }
+      }
+    }
     if (patch.scope !== undefined) {
       const raw = String(patch.scope || '')
       if (raw === 'global') next.scope = { kind: 'global', id: 'global', label: '通用' }
@@ -517,8 +601,10 @@ export function apply(ctx, config = {}) {
     if (patch.importance !== undefined) next.pinned = Boolean(next.pinned)
     restamp(next, 'user')
     s.save(next)
-    s.audit('library-update', { id: next.id, fields: Object.keys(patch) })
-    return { ok: true, message: '已保存', item: next }
+    const stateTouch = patch.floor !== undefined || patch.pinned !== undefined || patch.pin !== undefined
+    const updateAuditId = s.audit('library-update', { id: next.id, fields: Object.keys(patch), ...(stateTouch ? { prev: before } : {}) })
+    const floorAuditId = floorChanged ? s.audit('floor-change', { id: next.id, from: floorChanged.from, to: floorChanged.to, reason: next.floorReason, prev: before }) : 0
+    return { ok: true, message: '已保存', item: next, auditId: floorAuditId || updateAuditId }
   })
 
   route('/library/state', async (req) => {
@@ -526,6 +612,7 @@ export function apply(ctx, config = {}) {
     const s = getStore()
     const current = s.get(body.id)
     if (!current) return { ok: false, message: '这条记忆不在了' }
+    const before = undoSnapshot(current)
     const next = { ...current }
     if (body.action === 'wake') { delete next.dormantAt; delete next.archivedAt }
     else if (body.action === 'sleep') next.dormantAt = Date.now()
@@ -535,10 +622,22 @@ export function apply(ctx, config = {}) {
     else if (body.action === 'outdated') { next.invalidAt = Date.now(); next.invalidReason = String(body.reason || '用户标记为已过时').slice(0, 200) }
     else if (body.action === 'rollback') { delete next.invalidAt; delete next.invalidReason; delete next.supersededBy; delete next.archivedAt; delete next.dormantAt }
     else if (body.action === 'superseded') { next.supersededBy = String(body.by || 'user'); delete next.invalidAt }
+    else if (body.action === 'confirm') {
+      const cur = deriveFloor(current)
+      next.reviewStatus = 'accepted'
+      next.reviewedAt = Date.now()
+      delete next.dormantAt
+      if (cur !== 'knowledge' && cur !== 'anchor') {
+        next.floor = 'knowledge'
+        next.floorSetBy = 'user'
+        next.floorReason = '用户确认写回书房'
+        next.floorChangedAt = Date.now()
+      }
+    }
     else return { ok: false, message: '未知操作' }
     s.save(next)
-    s.audit('state', { id: next.id, action: body.action })
-    return { ok: true, message: '已更新状态', item: next }
+    const auditId = s.audit('state', { id: next.id, action: body.action, prev: before })
+    return { ok: true, message: '已更新状态', item: next, auditId }
   })
 
   // 收件箱：自动捕获只进候选，人工确认后才是星图正式条目。
@@ -563,11 +662,53 @@ export function apply(ctx, config = {}) {
     return { ...result, message: result.ok ? (body.action === 'reject' ? '已驳回，不会进入星图' : '已接收进星图') : result.message }
   })
 
-  // 使用计数只能由显式采用触发，读取/浏览/恢复包都不改 hits。
+  // 采用计数只能由显式采用触发；读取/浏览/恢复包不算采用，也不再累加旧版 hits。
   route('/usage', async (req) => {
     const body = await readBody(req)
-    const updated = recordUsage(getStore(), body.ids || [body.id], { kind: body.kind || 'used', query: body.query || '', source: body.source || 'panel' })
-    return { ok: true, updated, message: updated.length ? `已标记采用 ${updated.length} 条` : '没有可标记的条目' }
+    const s = getStore()
+    const ids = Array.isArray(body.ids) ? body.ids : body.id ? [body.id] : []
+    const updated = recordUsage(s, ids, { kind: body.kind || 'used', query: body.query || '', source: body.source || 'panel', sessionId: body.sessionId || '', opId: body.opId || '' })
+    saveHotIndex(s, { now: Date.now() })
+    return { ok: true, updated, message: updated.length ? `已标记采用 ${updated.length} 条` : '没有新标记的条目（不存在、已归档，或重复操作）' }
+  })
+
+  // 反馈闭环只读视图：今日采用 + 七日热层 + 冷却候选（dry-run，不落库）。
+  route('/usage/overview', async () => {
+    const s = getStore()
+    const now = Date.now()
+    const sessionId = (() => { try { const q = queryService(ctx); return q?.current?.id || q?.current?.sessionId || q?.currentSessionId || '' } catch { return '' } })()
+    const hot = saveHotIndex(s, { now, cwd: resolveCwd(ctx), sessionId })
+    return {
+      ok: true,
+      usage: usageOverview(s, { now }),
+      hot: { count: hot.count, ttlDays: hot.ttlDays, ids: hot.ids, generatedAt: hot.generatedAt },
+      cooling: coolingReport(s, { now }),
+    }
+  })
+
+  // 重建派生热层索引（不删正文）。
+  route('/hot', async () => {
+    const s = getStore()
+    const hot = saveHotIndex(s, { now: Date.now(), cwd: resolveCwd(ctx) })
+    return { ok: true, hot: { count: hot.count, ttlDays: hot.ttlDays, ids: hot.ids, generatedAt: hot.generatedAt } }
+  })
+
+  // 可逆冷却：默认只返回 dry-run 报告；body.action=apply 才把候选标记冷（可 restore 或被采用复活）。
+  route('/cooling', async (req) => {
+    const body = await readBody(req)
+    const s = getStore()
+    const now = Date.now()
+    if (body.action === 'apply') {
+      const result = applyCooling(s, body.ids, { now })
+      saveHotIndex(s, { now, cwd: resolveCwd(ctx) })
+      return { ok: true, ...result, cooling: coolingReport(s, { now }) }
+    }
+    if (body.action === 'restore') {
+      const result = restoreCooling(s, body.ids, { now })
+      saveHotIndex(s, { now, cwd: resolveCwd(ctx) })
+      return { ok: true, ...result, cooling: coolingReport(s, { now }) }
+    }
+    return { ok: true, cooling: coolingReport(s, { now }) }
   })
 
   // 合并重复：保留两条原文和修订历史，被合并条目标为 superseded，指向主条目；不物理删除。
@@ -676,5 +817,24 @@ export function apply(ctx, config = {}) {
     const list = getStore().audits(limit)
     // 兼容两种字段名：老记录可能只有 action
     return { ok: true, count: list.length, list: list.map((row) => ({ ...row, kind: row.kind || row.action || '?' })) }
+  })
+
+  // 可逆操作：按审计 id 撤销一次「层级 / 状态 / 确认」变更，恢复操作前的快照。
+  route('/audit/undo', async (req) => {
+    const body = await readBody(req)
+    const s = getStore()
+    const aid = Number(body.auditId)
+    const rec = s.auditById ? s.auditById(aid) : null
+    if (!rec) return { ok: false, message: '找不到这条审计记录' }
+    if (rec.kind === 'audit-undo') return { ok: false, message: '撤销记录本身不能再撤销' }
+    const detail = rec.detail && typeof rec.detail === 'object' ? rec.detail : {}
+    if (!detail.prev || !detail.id) return { ok: false, message: '这条操作没有可撤销的状态快照（仅层级/状态/确认操作可撤销）' }
+    if (s.isAuditUndone && s.isAuditUndone(aid)) return { ok: false, message: '这条操作已经撤销过了' }
+    const cur = s.get(detail.id)
+    if (!cur) return { ok: false, message: '条目已不存在，无法撤销' }
+    const next = applyUndoSnapshot({ ...cur }, detail.prev)
+    s.save(next)
+    const undoId = s.audit('audit-undo', { undoneId: aid, undoneKind: rec.kind, undoneAction: detail.action || '', id: detail.id })
+    return { ok: true, message: '已撤销，恢复到操作前的状态', id: detail.id, auditId: undoId, item: next }
   })
 }

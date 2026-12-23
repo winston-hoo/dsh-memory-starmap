@@ -6,3 +6,4 @@
         backfillLimit: 200
         defaultSecrecy: 1
         cloudExtract: false
+        sweepEnabled: false

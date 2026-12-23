@@ -8,6 +8,7 @@
 // 3. 有上限 —— packet 本身也要控预算，否则它就成了新的上下文污染源。
 import { redact } from './redact.js'
 import { renderLine } from './tools.js'
+import { deriveFloor, FLOOR_NAMES, promptEligible } from './floor.js'
 
 export const PACKET_BUDGET = 1800
 export const MODES = ['wip', 'handoff', 'origin']
@@ -22,9 +23,11 @@ const ORIGIN_RE = /(根因|结论|因为|导致|所以|踩坑|教训|失败|报�
 /** core 级条目永远进 packet —— 那是用户的底线。 */
 const CORE_REGION = 'core'
 
-function usable(it, includeSecret) {
+function usable(it, includeSecret, now, cwd) {
   if (!it || it.archivedAt || it.dormantAt || it.supersededBy || it.invalidAt) return false
   if (it.reviewStatus === 'rejected' || it.reviewStatus === 'quarantined') return false
+  // 分层过滤：储藏室（未复核/低值/过期）与失效的客厅情境不进恢复包
+  if (!promptEligible(it, { now, cwd })) return false
   if (Number.isFinite(Number(it.confidence)) && Number(it.confidence) < 0.7 && !it.pinned && it.source !== 'manual' && it.source !== 'tool') return false
   if (!includeSecret && Number(it.secrecy) >= 3) return false
   return Boolean(String(it.text || '').trim())
@@ -50,8 +53,8 @@ function score(kind, it, now) {
   const age = Math.max(0, now - (it.at || now)) / 86400000
   const recency = 1 / (1 + age / 30) // 30 天半衰
   const imp = Number(it.importance) || 0.5
-  const hits = Math.min(3, Number(it.hits) || 0)
-  let s = imp * 2 + recency + hits * 0.3
+  const adopted = Math.min(3, Number(it.adoptionCount) || 0)
+  let s = imp * 2 + recency + adopted * 0.3
   if (it.region === CORE_REGION) s += 3
   if (it.pin || it.pinned) s += 3
   if (kindOf(text) === kind) s += 2
@@ -69,7 +72,7 @@ function score(kind, it, now) {
 export function packRecovery(store, { mode = 'wip', cwd = '', query = '', limit = 8, budget = PACKET_BUDGET, includeSecret = false, now = Date.now() } = {}) {
   const kind = MODES.includes(mode) ? mode : 'wip'
   const cap = Math.max(1, Math.min(30, Number(limit) || 8))
-  const all = (store.all ? store.all() : []).filter((it) => usable(it, includeSecret))
+  const all = (store.all ? store.all() : []).filter((it) => usable(it, includeSecret, now, cwd))
 
   // 只在同一工作区里挑；工作区里一条都没有就退回全库（别让人拿个空包）
   const scoped = cwd ? all.filter((it) => !it.cwd || it.cwd === cwd) : all
@@ -135,6 +138,8 @@ export function packetView(packet) {
       region: it.region,
       at: it.at,
       pinned: Boolean(it.pin || it.pinned),
+      floor: deriveFloor(it),
+      floorName: FLOOR_NAMES[deriveFloor(it)] || '',
       kind: it.recovery?.type || it.memoryType || kindOf(it.text) || 'fact',
       evidence: Array.isArray(it.evidence) ? it.evidence : [],
     })),

@@ -1,7 +1,8 @@
-// 写入闸门：自动捕获先成为带证据的候选，只有高置信事实才直收，其余进收件箱。
-// 纯规则、本地执行；宁少勿滥。人工写入(tool/manual)走独立通道。
+// 写入闸门：自动捕获先成为带证据的候选，按分层契约只能落客厅/储藏室；
+// 想进书房/殿堂的提议与低置信条目都进收件箱，由用户审核后落层。
 import { randomUUID } from 'node:crypto'
 import { restamp } from './item.js'
+import { deriveFloor, isFloor } from './floor.js'
 
 const PROCESS_START = /^(好的?|嗯+|明白|收到|了解|让我|我先|我来|接下来|现在(?:我|先|需要|开始)|首先|然后|最后|下面|综上|总结一下|可以看到|从(?:上面|代码|测试|运行结果)|根据(?:你|上面|刚才)|我会|我们将|正在|已(?:经)?(?:完成|修复|更新|添加)|测试(?:通过|显示)|结果如下|所以(?:我|先|我们)|返回结果|输出如下)/
 const PROCESS_ANY = /(让我(?:先|来|查|读|看)|我先(?:读|查|看|运行)|接下来我|从源码(?:看|上)|从测试(?:结果|看)|上面(?:的|这段))(?!的(?:话|规则|约定))/
@@ -82,6 +83,15 @@ export function reviewCandidate(store, id, action = 'accept', patch = {}) {
   const now = Date.now()
   if (action === 'reject') {
     rec.status = 'rejected'; rec.reviewedAt = now; rec.reason = String(patch.reason || '用户驳回').slice(0, 120)
+    // 已入库的自动/候选条目：标为驳回，默认召回与提示词都不再返回（不删除）
+    const storedId = rec.itemId || rec.item?.id
+    const stored = storedId ? store.get(storedId) : null
+    if (stored) {
+      stored.reviewStatus = 'rejected'
+      stored.reviewedAt = now
+      stored.reviewNote = '收件箱驳回：' + rec.reason
+      store.save(stored)
+    }
     store.setJson('inbox', all)
     store.audit('inbox-reject', { id: rec.id, reason: rec.reason })
     return { ok: true, status: rec.status, id: rec.id }
@@ -93,12 +103,19 @@ export function reviewCandidate(store, id, action = 'accept', patch = {}) {
   if (extra.tags && !extra.topics) item.topics = extra.tags
   item.evidence = Array.isArray(item.evidence) && item.evidence.length ? item.evidence : [{ kind: 'candidate', at: rec.at, sessionId: rec.sessionId, turnSeq: rec.turnSeq, excerpt: norm(item.text).slice(0, 160) }]
   item.reviewedAt = now
+  item.reviewStatus = 'accepted'
+  // 审核通过即用户确认：默认落书房；只有用户在 patch 里显式指定 layer 才可能落殿堂/客厅/储藏室。
+  const proposed = item.floorSetBy === 'proposed' && (item.floor === 'knowledge' || item.floor === 'anchor') ? item.floor : ''
+  const asked = extra.floor && isFloor(extra.floor) ? extra.floor : (proposed || 'knowledge')
+  item.floor = asked
+  item.floorSetBy = 'user'
+  item.floorReason = '收件箱审核通过（用户确认' + (asked === 'anchor' ? '，固定为锚点' : '，落书房') + '）'
   delete item.archivedAt; delete item.dormantAt
-  restamp(item, 'user', now)
+  restamp(item, 'user', now, { resetExpiry: true })
   store.save(item)
   rec.status = 'accepted'; rec.reviewedAt = now; rec.itemId = item.id
   store.setJson('inbox', all)
-  store.audit('inbox-accept', { id: rec.id, itemId: item.id })
+  store.audit('inbox-accept', { id: rec.id, itemId: item.id, floor: deriveFloor(item) })
   return { ok: true, status: rec.status, item }
 }
 

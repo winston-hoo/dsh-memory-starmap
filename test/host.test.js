@@ -7,6 +7,7 @@ import { openStore } from '../src/store.js'
 import { classify } from '../src/classify.js'
 import { makeItem } from '../src/item.js'
 import { enqueueCandidate } from '../src/inbox.js'
+import { saveOrganizeQueue } from '../src/sweep.js'
 
 const CWD = 'D:/__starmap_host_integration__'
 
@@ -104,7 +105,8 @@ test('宿主工具与面板 API 全链路：写入、只读召回、人工采用
     const used = await memory.execute({ action: 'used', ids: [firstId], query: '发布前全量回归测试' }, {})
     assert.deepEqual(used.updated, [firstId])
     const afterUsed = await get('/memory/get', `?id=${encodeURIComponent(firstId)}`)
-    assert.equal(afterUsed.json.item.hits, 1)
+    assert.equal(afterUsed.json.item.adoptionCount, 1)
+    assert.equal(afterUsed.json.item.hits || 0, 0, '旧版 hits 不再累加')
     assert.ok(afterUsed.json.item.lastHit > 0)
 
     // 另开连接写入两条自动捕获候选；其中一条通过模型 inbox accept，另一条走面板 reject。
@@ -169,6 +171,103 @@ test('宿主工具与面板 API 全链路：写入、只读召回、人工采用
     })
     assert.equal(forbidden.status, 403)
     assert.equal(forbidden.json.ok, false)
+  } finally {
+    for (const off of disposers.reverse()) { try { off() } catch {} }
+  }
+})
+
+test('宿主手动整理 API：定时规则只入队，点现在整理才后台调用模型并可通过状态接口查询', async () => {
+  const dir = 'D:/__starmap_host_organize__'
+  const seed = openStore(dir)
+  seed.replaceAll([])
+  saveOrganizeQueue(seed, { version: 1, revision: 0, pending: [], seen: {} })
+  const item = makeItem('旧文：部署前记得重新运行回归测试', {
+    grade: { region: 'knowledge', tags: ['旧'], tier: 2, secrecy: 1, importance: 0.3 },
+    at: Date.now(), now: Date.now(), source: 'manual',
+  })
+  seed.save(item)
+  seed.close()
+
+  const routes = new Map()
+  const disposers = []
+  let modelRequest = null
+  const llm = {
+    async prepareCall(config) {
+      return {
+        config,
+        async *stream(opts) {
+          modelRequest = opts
+          yield {
+            type: 'text-delta',
+            text: JSON.stringify({ results: [{ id: item.id, action: 'update', confidence: 0.91, text: '部署前必须重新运行回归测试', topics: ['部署', '回归测试'] }] }),
+          }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      }
+    },
+  }
+  const services = new Map([
+    ['workspace', { cwd: dir }],
+    ['agentDefaultModel', { currentSelection: () => ({ provider: 'fake-provider', model: 'fake-model' }) }],
+    ['llm', llm],
+  ])
+  const ctx = {
+    get(key) { return services.get(key) },
+    effect(run) { const off = run(); if (typeof off === 'function') disposers.push(off) },
+    on() { return () => {} },
+    webServer: { register(route) { routes.set(route.path, route); return () => routes.delete(route.path) } },
+  }
+  apply(ctx, { autoCapture: false, sweepEnabled: false, llmMaxRetries: 0, organizeMinConfidence: 0.7 })
+  try {
+    const api = (path) => routes.get('/starmap/api' + path)
+    const get = (path) => responseReader(api(path), { url: '/starmap/api' + path })
+    const post = (path, body) => responseReader(api(path), { method: 'POST', body })
+
+    // sweepEnabled=false 时定时器不自动跑；手动只跑规则也不应调用模型。
+    const rulesOnly = await post('/sweep', { rulesOnly: true })
+    assert.equal(rulesOnly.status, 200)
+    assert.equal(rulesOnly.json.started, false)
+    assert.equal(rulesOnly.json.pending, 1)
+    assert.equal(modelRequest, null)
+
+    const started = await post('/sweep', {})
+    assert.equal(started.status, 200)
+    assert.equal(started.json.ok, true)
+    assert.equal(started.json.started, true)
+    let job = null
+    for (let i = 0; i < 100; i++) {
+      const status = await get('/sweep/status')
+      assert.equal(status.status, 200)
+      job = status.json.job
+      if (!job.running) break
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    assert.equal(job.running, false)
+    assert.equal(job.phase, 'done')
+    assert.equal(job.updated, 1)
+    assert.equal(job.pending, 0)
+    assert.equal(job.model.provider, 'fake-provider')
+    assert.equal(job.model.model, 'fake-model')
+    assert.equal(modelRequest.purpose, 'memory-starmap-organize')
+    assert.match(modelRequest.system, /长期记忆整理器/)
+
+    const detail = await responseReader(api('/memory/get'), { url: '/starmap/api/memory/get?id=' + encodeURIComponent(item.id) })
+    assert.equal(detail.json.item.text, '部署前必须重新运行回归测试')
+    assert.deepEqual(detail.json.item.topics, ['部署', '回归测试'])
+
+    // 面板状态接口暴露队列与最近一次语义整理结果。
+    const state = await get('/state')
+    assert.equal(state.json.sweep.queue.pending, 0)
+    assert.equal(state.json.sweep.queue.lastOrganizeResult.updated, 1)
+    assert.equal(state.json.organize.phase, 'done')
+
+    // 再点一次：没有新版本，不再调用模型。
+    modelRequest = null
+    const second = await post('/sweep', {})
+    assert.equal(second.json.started, false)
+    assert.equal(second.json.running, false)
+    assert.equal(modelRequest, null)
+    assert.match(second.json.message, /没有待语义整理/)
   } finally {
     for (const off of disposers.reverse()) { try { off() } catch {} }
   }

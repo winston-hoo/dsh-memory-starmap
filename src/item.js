@@ -1,6 +1,9 @@
 // 记忆的构造与盖章。写入前一次性算完，之后只读。
 // id 单调递增（同毫秒多次写入靠序号区分），保证「注入顺序 = at 顺序 = rowid 顺序」。
 import { createHash, randomUUID } from 'node:crypto'
+import { CONTEXTUAL_TTL_DAYS, defaultFloorFor, defaultFloorReason, isFloor } from './floor.js'
+
+const DAY = 86400000
 
 let lastStamp = 0
 let seq = 0
@@ -37,6 +40,9 @@ export function makeItem(text, {
   now = Date.now(),
   evidence = null,
   confidence = 1,
+  floor = '',
+  floorSetBy = '',
+  floorReason = '',
 } = {}) {
   const g = grade || {}
   const item = {
@@ -68,12 +74,24 @@ export function makeItem(text, {
     evidence: evidence || [{ kind: source, at, sessionId, turnSeq, excerpt: quote || item_text_of(text) }],
     state: 'live', // live | outdated | superseded | dormant | archived
   }
+  // 楼层：用户显式指定 > 按来源推导（LLM 自动产物不能直写书房/殿堂）
+  const explicit = (floorSetBy === 'user' || floorSetBy === 'proposed') && isFloor(floor)
+  item.floor = explicit ? floor : defaultFloorFor(item)
+  item.floorSetBy = floorSetBy === 'user' && explicit ? 'user' : (floorSetBy === 'proposed' && explicit ? 'proposed' : 'source')
+  item.floorReason = String(floorReason || defaultFloorReason(item.floor, source)).trim()
+  const baseExpiry = g.expiresAt ?? (item.tier === 0 ? null : now + 30 * DAY)
+  let expiresAt = baseExpiry
+  if (item.floor === 'contextual') {
+    // 客厅里的情境记忆必须有有效期：最多 7 天，且永不因 tier 0 变永久
+    const cap = now + CONTEXTUAL_TTL_DAYS * DAY
+    expiresAt = expiresAt == null ? cap : Math.min(Number(expiresAt) || cap, cap)
+  }
   item.stamp = {
     v: 1,
     at: now,
     tier: item.tier,
     secrecy: item.secrecy,
-    expiresAt: g.expiresAt ?? (item.tier === 0 ? null : now + 30 * 86400000),
+    expiresAt,
     hash: hashOf(item),
     by,
   }
@@ -86,14 +104,22 @@ function item_text_of(text) {
 }
 
 /** 改动内容时重新盖章（只改章，不动原始 stamp.at 的来源语义）。 */
-export function restamp(item, by = 'user', now = Date.now()) {
+export function restamp(item, by = 'user', now = Date.now(), { resetExpiry = false } = {}) {
+  const existing = Number.isFinite(Number(item.stamp?.expiresAt)) && item.stamp?.expiresAt != null
+    ? Number(item.stamp.expiresAt)
+    : null
+  let expiresAt = item.tier === 0 ? null : (resetExpiry ? now + 30 * DAY : (existing ?? now + 30 * DAY))
+  if (item.floor === 'contextual') {
+    const cap = now + CONTEXTUAL_TTL_DAYS * DAY
+    expiresAt = existing == null ? cap : Math.min(existing, cap)
+  }
   item.stamp = {
     ...(item.stamp || {}),
     v: 1,
     at: now,
     tier: item.tier,
     secrecy: item.secrecy,
-    expiresAt: item.tier === 0 ? null : (item.stamp?.expiresAt ?? now + 30 * 86400000),
+    expiresAt,
     hash: hashOf(item),
     by,
   }

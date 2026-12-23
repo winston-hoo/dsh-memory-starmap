@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { openStore } from '../src/store.js'
 import {
-  cleanConversationText, messageText, parseModelJson, normalizeMemories, createLlmExtractor,
+  cleanConversationText, messageText, parseModelJson, normalizeMemories, normalizeOrganizeResults, createLlmExtractor,
 } from '../src/llm.js'
 import {
   splitLongText, conversationMessages, chunkConversation, buildMemoryFromCandidate,
@@ -119,8 +119,39 @@ test('模型调用流：取 text-delta；max-tokens 截断后增大预算重试�
   assert.equal(seen[1].config.maxTokens, 1500)
   assert.equal(seen[1].config.messages[0].role, 'user')
   assert.equal(seen[1].config.messages[0].source.kind, 'memory-starmap')
-  assert.match(seen[1].config.system, /长期记忆抽取器/)
+  assert.match(seen[1].config.system, /带出处的结构化摘要/)
+  assert.match(seen[1].config.system, /evidenceQuote/)
+  assert.match(seen[1].config.system, /contextual/)
   assert.equal(seen[1].config.purpose, 'memory-starmap-distill')
+})
+
+test('手动语义整理走独立提示词与用途，只接收结果数组，不混用对话抽取格式', async () => {
+  let seen = null
+  const llm = {
+    async prepareCall(config, signal) {
+      return {
+        config: { ...config, temperature: 0 },
+        async *stream(opts) {
+          seen = opts
+          yield { type: 'text-delta', text: '{"results":[{"id":"mem_1","action":"update","confidence":0.88,"text":"整理后的保守改写","topics":["整理"]}]}' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      }
+    },
+  }
+  const ctx = { get: (k) => k === 'llm' ? llm : k === 'agentDefaultModel' ? { currentSelection: () => ({ provider: 'p', model: 'm' }) } : undefined }
+  const ex = createLlmExtractor({ ctx, getConfig: () => ({ llmMaxRetries: 0, llmConcurrency: 1 }), log: () => {} })
+  const res = await ex.organize({ items: [{ id: 'mem_1', text: '待整理原文', topics: ['旧'], region: 'knowledge', importance: 0.3 }] })
+  assert.equal(res.results.length, 1)
+  assert.equal(res.results[0].action, 'update')
+  assert.equal(res.resolved.model, 'm')
+  assert.equal(seen.purpose, 'memory-starmap-organize')
+  assert.match(seen.system, /长期记忆整理器/)
+  const userText = seen.messages[0].content[0].text
+  assert.match(userText, /"mem_1"/)
+  assert.match(userText, /待整理原文/)
+  assert.deepEqual(normalizeOrganizeResults({ results: [] }), [])
+  assert.throws(() => normalizeOrganizeResults({ memories: [] }), /缺少 results 数组/)
 })
 
 test('没有默认模型或流以 error 结束时显式失败', async () => {

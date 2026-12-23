@@ -74,8 +74,9 @@ test('memory_recall 是只读的，默认排除 L3；只有显式 used 才累计
   assert.ok(used.updated.includes(before.id))
   const after = store.get(before.id)
   assert.ok(after.lastHit > 0)
-  assert.equal(after.hits, 1, '显式采用后 hits 增加')
-  assert.ok(after.hitDays >= 1)
+  assert.equal(after.adoptionCount, 1, '显式采用后采用计数增加')
+  assert.ok(after.lastAdoptedAt > 0, '显式采用后记录采用时间')
+  assert.equal(after.hits || 0, 0, '旧版 hits 与采用分离，不再累加')
 })
 
 test('memory_forget 只休眠/归档，不删除', async () => {  const cwd = 'D:/__starmap_tool_test__'

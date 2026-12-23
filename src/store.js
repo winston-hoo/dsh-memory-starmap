@@ -10,10 +10,16 @@ import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { brightness } from './graph.js'
 import { stateOf } from './item.js'
+import { deriveFloor } from './floor.js'
 import { InvertedIndex } from './index-db.js'
 
 const ROOT = join(homedir(), '.dsh', 'plugins-data', 'memory-starmap')
-const SCHEMA = 2
+const SCHEMA = 3
+const FIELDS_COLS = 'id, at, last_hit, tier, secrecy, region, context, state, hash, text, floor'
+const FIELDS_UPDATE = `at=excluded.at, last_hit=excluded.last_hit, tier=excluded.tier, secrecy=excluded.secrecy,
+  region=excluded.region, context=excluded.context, state=excluded.state, hash=excluded.hash, text=excluded.text, floor=excluded.floor`
+const UPSERT_FIELDS = `INSERT INTO item_fields (${FIELDS_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(id) DO UPDATE SET ${FIELDS_UPDATE}`
 
 /** 工作区 → 目录名：先规范化再哈希，避免 `D:\x` 与 `D:/x` 被当成两个工作区。 */
 export function workspaceSlug(cwd) {
@@ -82,18 +88,21 @@ export class MemoryStore {
           context TEXT NOT NULL DEFAULT '',
           state TEXT NOT NULL DEFAULT 'live',
           hash TEXT NOT NULL DEFAULT '',
-          text TEXT NOT NULL DEFAULT ''
+          text TEXT NOT NULL DEFAULT '',
+          floor TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS item_fields_at ON item_fields(at DESC);
         CREATE INDEX IF NOT EXISTS item_fields_state ON item_fields(state, at DESC);
         CREATE INDEX IF NOT EXISTS item_fields_ctx ON item_fields(context);
         CREATE INDEX IF NOT EXISTS item_fields_hash ON item_fields(hash);
       `)
+      // v2 → v3：补楼层列并按当前分层规则全量重建投影（旧库没有 floor 列，也没存派生层）
+      const cols = new Set(this.db.prepare('PRAGMA table_info(item_fields)').all().map((c) => c.name))
+      if (!cols.has('floor')) this.db.exec(`ALTER TABLE item_fields ADD COLUMN floor TEXT NOT NULL DEFAULT ''`)
+      this.db.exec('CREATE INDEX IF NOT EXISTS item_fields_floor ON item_fields(floor, at DESC)')
       const rows = this.db.prepare('SELECT json FROM items').all()
-      const ins = this.db.prepare(`INSERT INTO item_fields (id, at, last_hit, tier, secrecy, region, context, state, hash, text)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET at=excluded.at, last_hit=excluded.last_hit, tier=excluded.tier, secrecy=excluded.secrecy,
-          region=excluded.region, context=excluded.context, state=excluded.state, hash=excluded.hash, text=excluded.text`)
+      this.db.exec('DELETE FROM item_fields')
+      const ins = this.db.prepare(UPSERT_FIELDS)
       for (const row of rows) {
         try { ins.run(...fieldsOf(JSON.parse(row.json))) } catch {}
       }
@@ -124,7 +133,7 @@ export class MemoryStore {
 
   /** 存量修复用：一次拿到判级要用的全部热字段 + 召回计数，避免为了几十条把全库 parse。 */
   classifyRows() {
-    return this.db.prepare(`SELECT id, text, at, last_hit, tier, secrecy, region, context, state, hash
+    return this.db.prepare(`SELECT id, text, at, last_hit, tier, secrecy, region, context, state, hash, floor
       FROM item_fields ORDER BY at DESC`).all()
   }
 
@@ -133,7 +142,7 @@ export class MemoryStore {
     const sets = []
     const args = []
     for (const [col, val] of Object.entries(patch)) {
-      if (!['tier', 'region', 'state', 'secrecy'].includes(col)) continue
+      if (!['tier', 'region', 'state', 'secrecy', 'floor'].includes(col)) continue
       sets.push(col + ' = ?')
       args.push(val)
     }
@@ -177,10 +186,7 @@ export class MemoryStore {
     try {
       this.db.prepare('INSERT INTO items (id, json) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json')
         .run(item.id, JSON.stringify(item))
-      this.db.prepare(`INSERT INTO item_fields (id, at, last_hit, tier, secrecy, region, context, state, hash, text)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET at=excluded.at, last_hit=excluded.last_hit, tier=excluded.tier, secrecy=excluded.secrecy,
-          region=excluded.region, context=excluded.context, state=excluded.state, hash=excluded.hash, text=excluded.text`)
+      this.db.prepare(UPSERT_FIELDS)
         .run(...fieldsOf(item))
       this.index.upsert(item)
       this.db.exec('COMMIT')
@@ -229,10 +235,7 @@ export class MemoryStore {
   reindexFields(items) {
     const list = Array.isArray(items) ? items : []
     if (!list.length) return 0
-    const ins = this.db.prepare(`INSERT INTO item_fields (id, at, last_hit, tier, secrecy, region, context, state, hash, text)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET at=excluded.at, last_hit=excluded.last_hit, tier=excluded.tier, secrecy=excluded.secrecy,
-        region=excluded.region, context=excluded.context, state=excluded.state, hash=excluded.hash, text=excluded.text`)
+    const ins = this.db.prepare(UPSERT_FIELDS)
     for (const item of list) if (item?.id) ins.run(...fieldsOf(item))
     return list.length
   }
@@ -243,12 +246,13 @@ export class MemoryStore {
    * 面板用的分页查询。走 item_fields 筛，只把选中的那 20 条 parse 成完整 json。
    * state 支持 live/dormant/outdated/superseded/archived/fading（fading = 亮但快灭）。
    */
-  page({ page = 0, size = 20, q = '', region = '', secrecy = '', state = '', now = Date.now() } = {}) {
+  page({ page = 0, size = 20, q = '', region = '', secrecy = '', state = '', floor = '', now = Date.now() } = {}) {
     const take = Math.max(1, Math.min(500, Number(size) || 20))
     const skip = Math.max(0, Number(page) || 0) * take
     const where = []
     const params = []
     if (region) { where.push('region = ?'); params.push(String(region)) }
+    if (floor) { where.push('f.floor = ?'); params.push(String(floor)) }
     if (secrecy !== '' && secrecy !== null && secrecy !== undefined) { where.push('secrecy = ?'); params.push(Number(secrecy)) }
     const st = String(state || '')
     // 状态是派生量：和 sweep 用同一个 now，跨天/跨测试才不会一个说活一个说睡
@@ -295,8 +299,10 @@ export class MemoryStore {
     const q = (sql) => this.db.prepare(sql).get()?.n || 0
     const byRegion = {}
     const bySecrecy = {}
+    const byFloor = {}
     for (const row of this.db.prepare('SELECT region, COUNT(*) n FROM item_fields GROUP BY region').all()) byRegion[row.region] = row.n
     for (const row of this.db.prepare('SELECT secrecy, COUNT(*) n FROM item_fields GROUP BY secrecy').all()) bySecrecy[row.secrecy] = row.n
+    for (const row of this.db.prepare("SELECT floor, COUNT(*) n FROM item_fields GROUP BY floor").all()) if (row.floor) byFloor[row.floor] = row.n
     const total = q('SELECT COUNT(*) n FROM item_fields') || q('SELECT COUNT(*) n FROM items')
     return {
       total,
@@ -309,6 +315,7 @@ export class MemoryStore {
       sessions: q("SELECT COUNT(DISTINCT json_extract(json, '$.sessionId')) n FROM items WHERE json_extract(json, '$.sessionId') IS NOT NULL"),
       byRegion,
       bySecrecy,
+      byFloor,
       lastWriteAt: (() => {
         try { return this.db.prepare('SELECT MAX(json_extract(json, \'$.stamp.at\')) n FROM items').get()?.n || 0 } catch { return now }
       })(),
@@ -344,13 +351,26 @@ export class MemoryStore {
   // ---------- 审计 ----------
 
   audit(kind, detail) {
-    this.db.prepare('INSERT INTO audit (at, kind, detail) VALUES (?, ?, ?)')
+    const info = this.db.prepare('INSERT INTO audit (at, kind, detail) VALUES (?, ?, ?)')
       .run(Date.now(), String(kind), typeof detail === 'string' ? detail : JSON.stringify(detail ?? {}))
+    return Number(info.lastInsertRowid || 0)
   }
 
   audits(limit = 50) {
-    return this.db.prepare('SELECT at, kind, detail FROM audit ORDER BY id DESC LIMIT ?').all(Math.max(1, Math.min(500, Number(limit) || 50)))
-      .map((r) => ({ at: r.at, kind: r.kind, detail: (() => { try { return JSON.parse(r.detail) } catch { return r.detail } })() }))
+    return this.db.prepare('SELECT id, at, kind, detail FROM audit ORDER BY id DESC LIMIT ?').all(Math.max(1, Math.min(500, Number(limit) || 50)))
+      .map((r) => ({ id: r.id, at: r.at, kind: r.kind, detail: (() => { try { return JSON.parse(r.detail) } catch { return r.detail } })() }))
+  }
+
+  /** 单条审计（带快照），供撤销操作按 id 回滚。 */
+  auditById(id) {
+    const r = this.db.prepare('SELECT id, at, kind, detail FROM audit WHERE id = ?').get(Number(id) || 0)
+    if (!r) return null
+    return { id: r.id, at: r.at, kind: r.kind, detail: (() => { try { return JSON.parse(r.detail) } catch { return r.detail } })() }
+  }
+
+  /** 某条审计是否已被撤销过：撤销记录本身是 audit-undo 行，undoneId 指向原审计。 */
+  isAuditUndone(id) {
+    return Boolean(this.db.prepare("SELECT 1 AS x FROM audit WHERE kind = 'audit-undo' AND detail LIKE ? LIMIT 1").get('%"undoneId":' + Number(id) + '%'))
   }
 
   /** 审计汇总：面板的「治理」页要看各动作次数和最近一次。 */
@@ -373,5 +393,6 @@ function fieldsOf(item) {
     stateOf(item),
     item.stamp?.hash || '',
     String(item.text || ''),
+    deriveFloor(item),
   ]
 }

@@ -23,8 +23,9 @@ const escapeForTemplate = (css) => css.replace(/\\/g, '\\\\').replace(/`/g, '\\`
 
 const starmap = stripModuleSyntax(read('client/parts/starmap.src.js'), { dropH: true })
 const galaxy = stripModuleSyntax(read('client/parts/galaxy.js'))
+const palace = stripModuleSyntax(read('client/parts/palace.js'))
 const panel = stripModuleSyntax(read('client/parts/panel.js'))
-const css = escapeForTemplate(read('client/parts/starmap.css') + '\n' + read('client/parts/panel.css'))
+const css = escapeForTemplate(read('client/parts/starmap.css') + '\n' + read('client/parts/panel.css') + '\n' + read('client/parts/palace.css'))
 
 // 诊断模式：把加载/注册结果写进 document.title，方便在浏览器里一眼看出卡在哪一步。
 const probe = process.argv.includes('--probe')
@@ -65,6 +66,9 @@ ${starmap}
 
 // ───────────────────────── 银河云图 ─────────────────────────
 ${galaxy}
+
+// ───────────────────────── 记忆宫殿（P3） ─────────────────────────
+${palace}
 
 // ───────────────────────── 面板 ─────────────────────────
 ${panel}

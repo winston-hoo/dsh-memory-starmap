@@ -178,8 +178,8 @@ export function buildMemoryFromCandidate(mem, chunk, { resolved = {}, cfg = {}, 
   const tierLabel = String(mem.tier || '').trim()
   let tier = TIER_BY_LABEL[tierLabel]
   if (!Number.isFinite(tier)) tier = region === 'core' ? 0 : assessed.tier
-  const floor = judgeSecrecy(text, Number(cfg.defaultSecrecy) || 0).level
-  const secrecy = Math.max(floor, Math.max(0, Math.min(3, Number(mem.secrecy) || 0)))
+  const secrecyFloor = judgeSecrecy(text, Number(cfg.defaultSecrecy) || 0).level
+  const secrecy = Math.max(secrecyFloor, Math.max(0, Math.min(3, Number(mem.secrecy) || 0)))
   const importance = Math.max(0, Math.min(1, Number.isFinite(Number(mem.importance)) ? Number(mem.importance) : (region === 'core' ? 0.85 : 0.55)))
   const confidence = Math.max(0, Math.min(1, Number.isFinite(Number(mem.confidence)) ? Number(mem.confidence) : 0.6))
   const quality = classify(text, { cwd: chunk.cwd, force: { tier, region, importance } })
@@ -201,6 +201,9 @@ export function buildMemoryFromCandidate(mem, chunk, { resolved = {}, cfg = {}, 
     at,
     excerpt: quote,
   }] : []
+  // LLM 只能提议层：contextual 直接进客厅（7 天有效）；knowledge 是「晋升提议」，
+  // 由 gate.proposeOnly 送进待审队列，用户确认前不落长期库；anchor 绝不接受。
+  const layer = mem.floor === 'knowledge' ? 'knowledge' : 'contextual'
   const item = makeItem(text, {
     grade,
     sessionId: chunk.sessionId,
@@ -214,6 +217,9 @@ export function buildMemoryFromCandidate(mem, chunk, { resolved = {}, cfg = {}, 
     now,
     evidence,
     confidence,
+    floor: layer,
+    floorSetBy: 'proposed',
+    floorReason: layer === 'knowledge' ? 'LLM 提议写入书房，待用户确认' : 'LLM 抽取的当前会话/项目情境（未复核）',
   })
   item.extractor = {
     provider: resolved.provider || '',
@@ -222,7 +228,9 @@ export function buildMemoryFromCandidate(mem, chunk, { resolved = {}, cfg = {}, 
     runId: runId || '',
     area: quality.region, // 仅留作诊断对照；不覆盖模型语义判断
   }
-  item.reviewNote = 'LLM 语义抽取，已自动入库；可在星图中修订或标为失效。'
+  item.reviewNote = layer === 'knowledge'
+    ? 'LLM 提议晋升书房，尚待确认；已在收件箱排队。'
+    : 'LLM 语义抽取的情境条目：未复核，7 天内仅当前会话/项目可用，可随时驳回或修订。'
   return item
 }
 
@@ -374,7 +382,7 @@ export function createDistiller({
         if (dryRun) {
           for (const mem of res.memories || []) {
             const item = buildMemoryFromCandidate(mem, chunk, { resolved, cfg, now: Date.now(), runId })
-            if (item) job.preview.push({ text: item.text, region: item.region, topics: item.topics, secrecy: item.secrecy, tier: item.tier, confidence: item.confidence, evidence: item.evidence?.[0] || null, sessionId: item.sessionId })
+            if (item) job.preview.push({ text: item.text, region: item.region, topics: item.topics, secrecy: item.secrecy, tier: item.tier, confidence: item.confidence, floor: item.floor, floorSetBy: item.floorSetBy, evidence: item.evidence?.[0] || null, sessionId: item.sessionId })
             else state.ignored++
           }
           state.doneChunks++
